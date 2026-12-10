@@ -771,8 +771,8 @@ def video_tokens(text: str) -> int:
 
 # the converters a server option's `type` names in the flag table
 CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
-              "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
-              "cost": cost_rate, "video-tokens": video_tokens}
+              "vision": vision_setting, "vision-max-pixels": vision_max_pixels, "image-url-host": image_url_host,
+              "budget": budget_count, "answer-room": answer_room, "cost": cost_rate, "video-tokens": video_tokens}
 ACTIONS = {"switch": "store_true", "append": "append", "on-off": argparse.BooleanOptionalAction}
 
 
