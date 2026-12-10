@@ -367,7 +367,36 @@ bool Engine::vis_fold_back(std::string& e) {
     return true;
 }
 
+// ---- --vision-idle-s: the start skips the staging; the first picture's request stages the weights here (it waits
+// for them, about the 1.8 s the start used to spend), and the server's idle loop releases them once the window ends
+
+bool Engine::vis_stage(std::string& e) {
+    if (vis_staged) return true;
+    const auto t0 = Clock::now();
+    std::string verr;
+    basalt::vision::Mmproj mp;
+    basalt::core::ModelSources srcs;
+    basalt::core::model_sources(model_file, srcs);
+    if (srcs.vision.empty()) verr = o.model + " has no vision/mmproj section";
+    const bool ok = verr.empty() && mp.open(srcs.vision, verr) && vis_enc.stage(mp, true, verr) && vis_enc.create(verr);
+    mp.release();
+    if (!ok) {
+        vis_enc.release();   // whatever got staged goes back: the pinned RAM stays with the system
+        e = "the image encoder: " + verr;   // the request gets it; the server goes on
+        return false;
+    }
+    vis_staged = true;
+    // no warm-up encode here: the start's one loads the product library's kernels on first use anyway, and the first
+    // picture pays for it just the same
+    basalt::log::info("basalt serve", "image encoder staged on the first picture: %.0f MiB of weights in pinned memory (%.1f s)",
+                      (double) vis_enc.weights_bytes() / 1048576.0,
+                      std::chrono::duration<double>(Clock::now() - t0).count());
+    return true;
+}
+
 bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
+    if (!vis_stage(e)) return false;
+    vis_last_use = Clock::now();
     if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
     if (!vis_enc.encode(patches, sz, rows)) {
         e = "the vision encoder failed: " + vis_enc.last_error();

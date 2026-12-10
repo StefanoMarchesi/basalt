@@ -154,7 +154,7 @@ class Engine;
 // model's side of its hooks, one per slot, over this.
 class Engine final : private Context {
 public:
-    explicit Engine(Context& context) : Context(context) {}
+    explicit Engine(Context& context) : Context(context), vis_staged(context.o.vision_idle_s <= 0) {}
     ~Engine();
     /// The draft-length rule's bins: those of the drafter the pack carries (the block drafter in place of the MTP).
     basalt::core::DraftCumTable draft_table() const {
@@ -390,9 +390,16 @@ private:
     void vis_detach();
     bool vis_fold_back(std::string& e);   // --exp gdn_fold: the parked fold comes back once no picture is worked on
     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
+    /// --vision-idle-s: stages the encoder's weights the start skipped, on the first picture's request (vision.cpp)
+    bool vis_stage(std::string& e);
+    /// --vision-idle-s: the idle loop's step (Runtime::vision_idle_step through Session): releases the pinned
+    /// weights after o.vision_idle_s seconds without a picture; true while the window has not ended
+    bool vision_idle_step();
     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
     std::vector<basalt::model::ModelSession::ImageKvHold> vis_kv_holds;
+    bool vis_staged;                        ///< the encoder's weights are in pinned memory (--vision-idle-s: the first picture stages them)
+    Clock::time_point vis_last_use{};       ///< the last picture read (steady); --vision-idle-s releases after o.vision_idle_s
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
     // the stage sides' counterpart of vram_evicted, one per stage (stages[k - 1]); sized in init_verify (kv_side() guards it)
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_evicted{};

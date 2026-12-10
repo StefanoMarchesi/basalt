@@ -167,10 +167,12 @@ int vision(Context& context) {
 
     // ---- --vision: the image encoder's weights staged in pinned host memory, its stream and product handle made,
     // and one full-size encode run in a temporary region (the product library loads its kernels on first use), all
-    // before the expert cache is sized: afterwards the encoder holds no VRAM until an ENC borrows cache slots
+    // before the expert cache is sized: afterwards the encoder holds no VRAM until an ENC borrows cache slots.
+    // --vision-idle-s: nothing is staged now; the first picture's request stages the weights (Engine::vis_stage)
+    // and the server's idle loop releases them after o.vision_idle_s seconds without pictures
     basalt::vision::CudaEncoder vis_enc;
     const int vis_max_tokens = vision_geometry().max_tokens;
-    if (o.vision_in_engine && o.serve) {
+    if (o.vision_in_engine && o.serve && o.vision_idle_s <= 0) {
         const auto t0 = Clock::now();
         std::string verr;
         basalt::vision::Mmproj mp;
