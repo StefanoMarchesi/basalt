@@ -230,6 +230,10 @@ public:
     /// Idle conversations without a turn for --conversation-idle-seconds leave VRAM. True when one left.
     virtual bool expire_idle_conversations() { return false; }
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
+    /// --vision-idle-s: the idle branch wakes once a second while this stays true (commands.cpp): a model whose
+    /// in-engine image encoder loads on demand releases its weights after o.vision_idle_s seconds without pictures,
+    /// through its sessions.  False by default: the idle branch behaves as before.
+    virtual bool vision_idle_step() { return false; }
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};
     /// The model's expert counts so far (none for a dense model).

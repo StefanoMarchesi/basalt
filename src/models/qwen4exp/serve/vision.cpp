@@ -394,6 +394,19 @@ bool Engine::vis_stage(std::string& e) {
     return true;
 }
 
+bool Engine::vision_idle_step() {
+    if (!vis_staged || o.vision_idle_s <= 0) return false;
+    const double since = std::chrono::duration<double>(Clock::now() - vis_last_use).count();
+    if (since < (double) o.vision_idle_s) return true;
+    if (vis_attached_tokens > 0) vis_detach();   // defensive: the ENC path gives its lent slots back after every image
+    const double mib = (double) vis_enc.weights_bytes() / 1048576.0;   // read before the release frees them
+    vis_enc.release();
+    vis_staged = false;
+    basalt::log::info("basalt serve", "image encoder released after %.0f s without pictures: %.0f MiB of pinned RAM are back",
+                      since, mib);
+    return false;
+}
+
 bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
     if (!vis_stage(e)) return false;
     vis_last_use = Clock::now();

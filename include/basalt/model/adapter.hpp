@@ -518,6 +518,10 @@ public:
     virtual void images_begin(const std::vector<ImageKvHold>& holds) { (void) holds; }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
+    /// --vision-idle-s: the server's idle loop calls this once a second while it stays true: a model whose
+    /// in-engine image encoder loads on demand releases its weights after `CommonOptions::vision_idle_s` seconds
+    /// without a picture and then returns false.  False by default (the encoder is staged at the start, or none).
+    virtual bool vision_idle_step() { return false; }
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as
     /// encode_image gave it.
     virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid) {

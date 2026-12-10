@@ -81,6 +81,8 @@ public:
     void sleep_command(bool down, std::string& e, std::string& reply) override;
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;
+    // --vision-idle-s: the engine's on-demand image encoder, through any session (they share one engine)
+    bool vision_idle_step() override { return sessions_[0]->vision_idle_step(); }
     MediaCache<Block> media_cache;
     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,
     // the solo session's and every idle slot's.

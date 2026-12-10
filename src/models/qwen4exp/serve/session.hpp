@@ -113,6 +113,7 @@ public:
                                        basalt::model::ImageGrid& grid) override;
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
     void images_done() override;
+    bool vision_idle_step() override { return e_.vision_idle_step(); }   // --vision-idle-s: the shared engine's encoder
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) override;
 
     // the engine's facts
