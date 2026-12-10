@@ -179,6 +179,10 @@ struct CommonOptions {
     /// model file's `vision/mmproj` section in place; its weights stay in pinned host memory; each ENC command borrows
     /// expert-cache slots, encodes in them and refills them.
     bool vision_in_engine = false;
+    /// --vision-idle-s N (--serve, --vision dynamic): the image encoder is not staged at the start; the first
+    /// image's request stages it (the request waits for the staging), and the server's idle loop releases its
+    /// pinned weights after N seconds without images.  0 (the default): staged at the start and kept, as before.
+    int vision_idle_s = 0;
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole prompt
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.

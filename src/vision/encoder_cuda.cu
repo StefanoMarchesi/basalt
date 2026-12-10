@@ -662,6 +662,11 @@ struct CudaEncoder::Impl {
         arena_size = 0;
         nmax = 0;
     }
+    // --vision-idle-s: the region goes and with it the weight image, whose pinned RAM returns to the system
+    void release() {
+        detach();
+        release_image();
+    }
 
     bool init(const Mmproj& m, int max_tokens, std::string& e) {
         if (max_tokens <= 0 || max_tokens > INT_MAX / (K * K)) { e = "invalid max_tokens"; return false; }
@@ -955,6 +960,7 @@ bool CudaEncoder::attach(void* arena, size_t bytes, int max_tokens, std::string&
     return false;
 }
 void CudaEncoder::detach() { impl_->detach(); }
+void CudaEncoder::release() { impl_->release(); }
 size_t CudaEncoder::device_bytes() const { return impl_->arena_size; }
 std::string CudaEncoder::last_error() const { return impl_->err; }
 

@@ -34,6 +34,10 @@ public:
     size_t arena_bytes(int max_tokens) const;
     bool attach(void* arena, size_t bytes, int max_tokens, std::string& err);
     void detach();
+    /// The --vision-idle-s release: waits the stream, forgets the region and frees the weight image, so its pinned
+    /// RAM goes back to the system.  `stage` loads the weights again; the stream, the product handle and the events
+    /// stay (`create` is then idle).
+    void release();
 
     /// As CpuEncoder::encode (a picture's 768-wide rows or a video group's 1536-wide ones); the taps copy to the host
     /// and are for parity runs only.

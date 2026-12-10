@@ -163,6 +163,9 @@ no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Ne
 vision.help = "--serve takes images and videos, encoded in this process (it reads the model\nfile's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\nfor the encoder and give them back refilled"
 vision-external.help = "--serve takes images whose embeddings come from basalt-vision --model FILE\n(GENI requests)"
 vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
+vision-idle-s.flag = {value = "N", type = "int", min = 0, default = 0}
+vision-idle-s.help = "--vision dynamic: the encoder's pinned weights leave RAM after N seconds\nwithout images and load on the next image's request (about 2 s for that\none); 0 = staged at the start, as before (default {default})"
+vision-idle-s.doc = {binary = "engine", type = "integer (seconds)", default = "0 (off)", text = "With `vision: dynamic`, the engine's image encoder is not loaded at the start: the first image's request loads it (about 2 s for that request) and the weights leave the pinned RAM after this many seconds without images."}
 no-prompt-skip.flag = {models = ["deepseek41"]}
 no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
 no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}
