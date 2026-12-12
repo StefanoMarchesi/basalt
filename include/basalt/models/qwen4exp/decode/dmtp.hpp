@@ -17,6 +17,7 @@
 // scoring is skipped.
 #pragma once
 
+#include "basalt/core/gpu_wait.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
@@ -229,6 +230,7 @@ private:
     const float* t1_prob_ = nullptr;    ///< its chance, device
     const float* h_mtp_src_ = nullptr;  ///< the MTP's captured pre-head hidden (the conditioner's input)
     std::vector<cudaGraphExec_t> gexec_;   ///< per session: the captured draft round (the rings bake in)
+    LazyWait lazy_draft_;
     int64_t att_cells_ = 0;
     // the case dump (--exp dmtp_case=PATH): the context rows' taps and positions shadowed on the host while it waits
     // for the trigger round, then that round's rows beside them, written once

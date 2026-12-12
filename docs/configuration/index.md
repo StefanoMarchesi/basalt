@@ -132,6 +132,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `gpu` | entry or engine | `"0"`, `"0,1"`, `"all"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md) |
 | `gpu-mode` | entry or engine | `"peer"`, `"split"`, `"pool"` (server only); `"tensor"` parses but every model refuses it | none | What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes) |
 | `gpu-share` | entry or engine | `"3,1"` | by the mode | Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares) |
+| `gpu-wait` | entry or engine | `auto`, `spin`, `yield`, `block`, `lazy` | `auto` | How host threads wait on GPU windows. `auto`/`spin`/`yield`/`block` set CUDA's device schedule flag when the cards' contexts are made; `lazy` keeps CUDA's own wait and sleeps through most of each predicted wait (the Qwen4-35B-A3B drafter's draft round) before it, cutting host CPU usage on laptops without changing output. |
 | `peer-reserve-mib` | entry or engine | MiB, or a list | 600 | VRAM each peer card keeps free (a list gives one value per peer, in `gpu` order) after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards) |
 
 ## Context and KV cache

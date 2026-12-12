@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 fadb52b59a1395d0004b57aaa78f261f973e03982e51159c07993edcc88e4fc7
+// table sha256 f8922bde313dd6cc26fd2810210590fb8720e0d94d2bb999f2aeebfb3f7bb4a8
 // models sha256 ddf978cf5d9b0b167416fe91f83a875e193b79a6912acdb76b4f195db56ed846
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -74,6 +74,7 @@ BASALT_FLAG(gpu_only_full, "--gpu-only-full", Switch, false, false, 0x1, 0x0, 0,
 BASALT_FLAG(gpu_plan, "--gpu-plan", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(gpu_share, "--gpu-share", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(gpu_stages, "--gpu-stages", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(gpu_wait, "--gpu-wait", Choice, true, false, 0x0, 0x0, 0, "auto|spin|yield|block|lazy", "--gpu-wait: auto, spin, yield, block or lazy", "basalt")
 BASALT_FLAG(grammar, "--grammar", Choice, true, false, 0x0, 0x0, 0, "on|off", "--grammar: on or off", "basalt")
 BASALT_FLAG(graph_only, "--graph-only", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(greedy, "--greedy", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")

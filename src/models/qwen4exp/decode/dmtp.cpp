@@ -553,7 +553,7 @@ bool DmtpDrafter::draft_core(int sess, const float* emb, const float* h_mtp, int
 }
 
 int DmtpDrafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n) {
-    cudaStreamSynchronize(s);
+    (void) stream_sync(s, lazy_draft_);
     if (case_dumped_) {   // the stream is synced: the case's rows are on the host
         case_write(case_at_pos_);
         case_dumped_ = false;
