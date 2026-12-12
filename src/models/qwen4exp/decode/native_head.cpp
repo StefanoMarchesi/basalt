@@ -251,10 +251,11 @@ const NativeEmbed* native_embed() { return g_embed; }
 NativeEmbed::~NativeEmbed() {
     if (hot_) cudaFree(hot_);
     if (host_) cudaFreeHost(host_);
-    else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
+    else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM table: --embedding-gpu, or the fallback below
 }
 
-bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err) {
+bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, bool on_gpu, LoadPlan& reads,
+                       std::string& err) {
     try {
         const basalt::GgufModel model(shards);
         err = basalt::model::check_architecture(model.meta());
@@ -281,7 +282,20 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         it.file = reads.file(gguf.path());
         it.off = gguf.data_start() + t->offset;
         it.bytes = bytes_;
-        if (cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        if (on_gpu) {
+            // --embedding-gpu: the whole table on the main card's VRAM, read in the caller's pass; no host memory and
+            // no hot rows (every row is already there), and a card without room is an error, never a quiet return to RAM
+            void* d = nullptr;
+            if (cudaMalloc(&d, bytes_) != cudaSuccess) {
+                cudaGetLastError();
+                err = "native embedding: out of device memory for the token embedding (--embedding-gpu)";
+                return false;
+            }
+            it.dev = d;
+            cudaGetDevice(&it.device);
+            reads.add(it);
+            dev_ = d;
+        } else if (cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
             // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts
             // themselves (three cards). The table is only gathered from, so keep it in the current device's VRAM
             // instead: it costs its size there and reads faster than over PCIe.

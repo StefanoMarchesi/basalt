@@ -177,6 +177,14 @@ int main(int argc, char** argv) {
         check(all.size() == 3 && all[0].flag == "--relaxed-drafting" && all[1].effect == "--route-prior 1.5 changes expert routing" &&
                   all[2].effect == "--route-tail-skip 9 drops low-ranked missed experts",
               "qwen4exp: every lossy flag, bare ones at their defaults, in the warning order");
+        {   // --embedding-gpu: the token embedding on the main card's VRAM instead of page-locked RAM
+            const auto o = q->make_options();
+            std::vector<std::string> words = {"basalt", "--embedding-gpu"};
+            std::vector<char*> argv;
+            for (auto& w : words) argv.push_back(w.data());
+            int i = 1;
+            check(take_flag(*q, argv, i, *o) && o->embedding_gpu, "qwen4exp --embedding-gpu is taken");
+        }
     }
     // the routing flags of every mixture-of-experts model: the bare prior is the model's own; the tail skip needs the pack's
     // experts per token, so without a pack it is refused

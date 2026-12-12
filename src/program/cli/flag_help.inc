@@ -39,6 +39,8 @@
 "                       every layer and the others help), split (the layers are divided) or tensor\n"
 "  --gpu-share A,B,..   the cards' relative shares, one positive number per card in the order of --gpu\n"
 "                       (like 3,1); not with one card\n"
+"  --embedding-gpu      Qwen4-35B-A3B: the token embedding (515 MiB) on the main card instead of\n"
+"                       page-locked RAM (for an integrated GPU with memory of its own; one GPU only)\n"
 "  --gpu-plan           print the GPU choice as one JSON line and exit (no model needed)\n"
 "  --plan-reclaim-mib CARD:MIB,..  --gpu-plan: count this much more of each card as free, by --gpu number (like\n"
 "                       0:21504,1:3100): the memory of a running server the planned start replaces\n"

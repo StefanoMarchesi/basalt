@@ -85,15 +85,18 @@ private:
 /// is read over PCIe per token.  The rows of the lowest ids (the byte-level BPE gives the most frequent tokens the
 /// lowest ids) also have a VRAM copy, `kHotRows` of them, which the gathers read instead: it is allocated before the
 /// expert cache is sized, so it comes out of that cache.  `embed_row`, the verify window and the MTP drafter use it
-/// instead of the canonical table when it is set (`set_native_embed`).
+/// instead of the canonical table when it is set (`set_native_embed`).  With `on_gpu` (--embedding-gpu) the whole
+/// table stays on the main card's VRAM instead: no host memory and no hot rows, every row already there.
 class NativeEmbed {
 public:
     NativeEmbed() = default;
     ~NativeEmbed();
     NativeEmbed(const NativeEmbed&) = delete;
     NativeEmbed& operator=(const NativeEmbed&) = delete;
-    /// The table in pinned host memory (or VRAM) and its hot rows' copy, read in the caller's pass (`reads`).
-    bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err);
+    /// The table in pinned host memory (or VRAM) and its hot rows' copy, read in the caller's pass (`reads`);
+    /// `on_gpu` (--embedding-gpu) puts the whole table on the main card's VRAM instead, with no hot rows.
+    bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, bool on_gpu, LoadPlan& reads,
+              std::string& err);
     /// Rows for device token ids.
     void gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const;
     /// One row for a host token id.

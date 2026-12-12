@@ -82,6 +82,9 @@ gpu-mode.flag = {value = "MODE", type = "string"}
 gpu-mode.help = "what two or more GPUs do together, required with them: peer (the main card runs\nevery layer and the others help), split (the layers are divided) or tensor"
 gpu-share.flag = {value = "A,B,..", type = "string"}
 gpu-share.help = "the cards' relative shares, one positive number per card in the order of --gpu\n(like 3,1); not with one card"
+embedding-gpu.flag = {models = ["qwen4exp"]}
+embedding-gpu.help = "Qwen4-35B-A3B: the token embedding (515 MiB) on the main card instead of\npage-locked RAM (for an integrated GPU with memory of its own; one GPU only)"
+embedding-gpu.doc = {type = "switch", default = "off", text = "Qwen4-35B-A3B, one GPU only. Keep the token embedding (Q8_0, 515 MiB) in the main card's VRAM instead of page-locked host RAM (for an integrated GPU with memory of its own)."}
 gpu-plan.help = "print the GPU choice as one JSON line and exit (no model needed)"
 gpu-plan.doc = {binary = "engine", default = "", text = "Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON, with what the start would place on each card and in RAM ([the memory section](gpus.md#what-fits-the-plans-memory-section)), and exit."}
 plan-reclaim-mib.flag = {value = "CARD:MIB,..", type = "custom"}
