@@ -372,6 +372,7 @@ bool Engine::vis_fold_back(std::string& e) {
 
 bool Engine::vis_stage(std::string& e) {
     if (vis_staged) return true;
+    const basalt::core::OnDevice on_main(0);   // the encoder's streams belong to the main card
     const auto t0 = Clock::now();
     std::string verr;
     basalt::vision::Mmproj mp;
