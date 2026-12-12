@@ -16,7 +16,7 @@ if __name__ == "__main__":  # basalt-bench runs this file from the caller's work
 
 from serve import ROOT, flag_table
 from serve.engine.image_source import parse_url_host
-from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
+from serve.engine.vision import IMAGE_MAX_PIXELS, IMAGE_MIN_PIXELS, VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
 from serve.util.config_json import load_config_json
 from serve.util.console import tagged
 from serve.util.parallel import parallel_map
@@ -683,6 +683,19 @@ def vision_setting(text: str) -> str:
         return vision_mode(text)
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def vision_max_pixels(text: str) -> int:
+    """argparse type: an image's downscale pixel cap, 0 (off) or IMAGE_MIN_PIXELS..IMAGE_MAX_PIXELS."""
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected 0 (off) or a whole number from {IMAGE_MIN_PIXELS} to {IMAGE_MAX_PIXELS}, not {text!r}") from None
+    if n != 0 and not IMAGE_MIN_PIXELS <= n <= IMAGE_MAX_PIXELS:
+        raise argparse.ArgumentTypeError(
+            f"expected 0 (off) or a whole number from {IMAGE_MIN_PIXELS} to {IMAGE_MAX_PIXELS}, not {n}")
+    return n
 
 
 def image_url_host(text: str) -> str:
