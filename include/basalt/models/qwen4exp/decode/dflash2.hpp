@@ -27,6 +27,7 @@
 
 #include "basalt/kernels/q8_mma.hpp"
 
+#include "basalt/core/gpu_wait.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -307,6 +308,8 @@ private:
         bool tried = false;
     };
     std::vector<BatchGraph> batch_graphs_;
+    LazyWait lazy_draft_{};
+    LazyWait lazy_batch_{};
 };
 
 }  // namespace basalt::core
