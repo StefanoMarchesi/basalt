@@ -452,7 +452,7 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
         return false;
     }
     c.state_a.resize(rs.bytes());
-    std::memcpy(c.state_a.data(), rs.head.data(), rs.head.size());
+    if (!basalt::core::checkpoint_head_in(c.state_a, rs.head.data(), rs.head.size(), err)) return false;
     // each card's part on its own device
     const std::vector<basalt::core::SaveSegment> seg{{c.state_a.data() + rs.head.size(), rs.regions}};
     // every caller drains the pending save first (ckd_finish), so nothing but this checkpoint's own part is in flight here

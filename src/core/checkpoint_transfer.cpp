@@ -24,6 +24,10 @@ void unlock_block(void* p) {
     if (cudaHostUnregister(p) != cudaSuccess) cudaGetLastError();
 }
 
+void free_device_block(void* p) {
+    if (cudaFree(p) != cudaSuccess) cudaGetLastError();
+}
+
 bool fail(std::string& error, const char* what, cudaError_t status) {
     error = std::string("checkpoint transfer ") + what + ": " + cudaGetErrorString(status);
     return false;
@@ -62,14 +66,114 @@ bool host_range_pinned(const void* p) {
     return a.type == cudaMemoryTypeHost;
 }
 
+bool host_range_on_device(const void* p) {
+    cudaPointerAttributes a{};
+    if (cudaPointerGetAttributes(&a, p) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return a.type == cudaMemoryTypeDevice;
+}
+
+bool checkpoint_pool_reserve_vram(size_t bytes, size_t count, std::string& error) {
+    std::vector<void*> got;
+    for (size_t i = 0; i < count; ++i) {
+        void* b = nullptr;
+        const cudaError_t e = cudaMalloc(&b, bytes);
+        if (e != cudaSuccess) {
+            for (void* x : got) (void) cudaFree(x);
+            error = std::string("checkpoint pool (VRAM) reserve: ") + cudaGetErrorString(e);
+            return false;
+        }
+        got.push_back(b);
+    }
+    kCheckpointBlockFree = &free_device_block;
+    CheckpointBytes::allocator_type::reserve_device(got, bytes);
+    return true;
+}
+
+bool checkpoint_head_in(CheckpointBytes& to, const void* head, size_t bytes, std::string& error) {
+    if (bytes == 0) return true;
+    uint8_t* dst = to.data();
+    if (dst == nullptr || head == nullptr) {
+        error = "checkpoint transfer: a running-state head has no buffer";
+        return false;
+    }
+    if (host_range_on_device(dst)) {
+        if (const cudaError_t e = cudaMemcpy(dst, head, bytes, cudaMemcpyHostToDevice); e != cudaSuccess)
+            return fail(error, "head copy in", e);
+        return true;
+    }
+    std::memcpy(dst, head, bytes);
+    return true;
+}
+
+bool checkpoint_head_out(const CheckpointBytes& from, void* dst, size_t bytes, std::string& error) {
+    if (bytes == 0) return true;
+    const uint8_t* src = from.data();
+    if (dst == nullptr || src == nullptr) {
+        error = "checkpoint transfer: a running-state head has no buffer";
+        return false;
+    }
+    if (host_range_on_device(src)) {
+        if (const cudaError_t e = cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost); e != cudaSuccess)
+            return fail(error, "head copy out", e);
+        return true;
+    }
+    std::memcpy(dst, src, bytes);
+    return true;
+}
+
+bool checkpoint_adopt(ConversationCheckpoint& dst, const ConversationCheckpoint& src, std::string& error) {
+    dst = ConversationCheckpoint{};
+    dst.source = src.source;
+    dst.ids = src.ids;
+    dst.imgs = src.imgs;
+    dst.used = src.used;
+    // --checkpoint-pool-vram refuses a layer split at startup (cache_size.cpp): stage parts are empty there, and a
+    // host-mode copy of them stays the vector's.
+    dst.stage_parts = src.stage_parts;
+    CheckpointBytes* const to[5] = {&dst.state_a, &dst.state_b, &dst.state_c, &dst.state_d, &dst.state_e};
+    const CheckpointBytes* const from[5] = {&src.state_a, &src.state_b, &src.state_c, &src.state_d, &src.state_e};
+    for (int k = 0; k < 5; ++k) {
+        const size_t n = from[k]->size();
+        if (n == 0) continue;
+        to[k]->resize(n);   // a pooled block: device in --checkpoint-pool-vram mode
+        const bool src_dev = host_range_on_device(from[k]->data());
+        const bool dst_dev = host_range_on_device(to[k]->data());
+        if (!src_dev && !dst_dev) {
+            std::memcpy(to[k]->data(), from[k]->data(), n);   // host mode: as the vector copy did
+            continue;
+        }
+        const cudaMemcpyKind kind = src_dev ? (dst_dev ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost)
+                                            : cudaMemcpyHostToDevice;
+        if (const cudaError_t e = cudaMemcpy(to[k]->data(), from[k]->data(), n, kind); e != cudaSuccess)
+            return fail(error, "checkpoint adopt", e);
+    }
+    return true;
+}
+bool checkpoint_adopt_chain(std::vector<ConversationCheckpoint>& dst, const std::vector<ConversationCheckpoint>& src,
+                            std::string& error) {
+    dst.clear();
+    dst.reserve(src.size());
+    for (const ConversationCheckpoint& s : src) {
+        ConversationCheckpoint c;
+        if (!checkpoint_adopt(c, s, error)) return false;
+        dst.push_back(std::move(c));
+    }
+    return true;
+}
+
 bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t stream, std::string& error) {
     if (!validate_segments(segments, error)) return false;
     bool queued = false;
     for (const SaveSegment& s : segments) {
+        // the bytes a --checkpoint-pool-vram pool holds are device memory: the copy is device-to-device
+        const cudaMemcpyKind kind = host_range_on_device(s.host) ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
         size_t at = 0;
         for (const DeviceRegion& r : s.regions) {
             if (r.bytes == 0) continue;
-            if (const cudaError_t e = cudaMemcpyAsync(s.host + at, r.dev, r.bytes, cudaMemcpyDeviceToHost, stream); e != cudaSuccess) {
+            if (const cudaError_t e = cudaMemcpyAsync(s.host + at, r.dev, r.bytes, kind, stream); e != cudaSuccess) {
                 if (queued) (void) cudaStreamSynchronize(stream);
                 return fail(error, "copy out", e);
             }
@@ -85,10 +189,12 @@ bool checkpoint_copy_in(const std::vector<RestoreSegment>& segments, cudaStream_
     if (!validate_segments(segments, error)) return false;
     bool queued = false;
     for (const RestoreSegment& s : segments) {
+        // as copy out: a --checkpoint-pool-vram block is device memory, the copy device-to-device
+        const cudaMemcpyKind kind = host_range_on_device(s.host) ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
         size_t at = 0;
         for (const DeviceRegion& r : s.regions) {
             if (r.bytes == 0) continue;
-            if (const cudaError_t e = cudaMemcpyAsync(r.dev, s.host + at, r.bytes, cudaMemcpyHostToDevice, stream); e != cudaSuccess) {
+            if (const cudaError_t e = cudaMemcpyAsync(r.dev, s.host + at, r.bytes, kind, stream); e != cudaSuccess) {
                 if (queued) (void) cudaStreamSynchronize(stream);
                 return fail(error, "copy in", e);
             }
@@ -200,7 +306,8 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
             break;
         }
         total += n;
-        if (n && !host_range_pinned(s.host)) loose += n;
+        // a --checkpoint-pool-vram block is device memory: its copy runs device-to-device, it never bounces
+        if (n && !host_range_pinned(s.host) && !host_range_on_device(s.host)) loose += n;
     }
     // host bytes the driver would stage itself make the copy wait for the host: more than the bounce buffer holds, and
     // the save is made at once instead
@@ -232,13 +339,14 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
     for (const SaveSegment& s : segments) {
         const size_t n = s.bytes();
         if (n == 0) continue;
-        const bool direct = host_range_pinned(s.host);
+        const bool direct = host_range_pinned(s.host) || host_range_on_device(s.host);
         uint8_t* to = direct ? s.host : bounce_ + bounced;
         if (!direct) {
             tail_.push_back({s.host, bounce_ + bounced, n});
             bounced += n;
         }
-        if (e = cudaMemcpyAsync(to, spare_ + from, n, cudaMemcpyDeviceToHost, stream_); e != cudaSuccess) {
+        if (e = cudaMemcpyAsync(to, spare_ + from, n,
+                                host_range_on_device(to) ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, stream_); e != cudaSuccess) {
             (void) cudaStreamSynchronize(stream_);
             tail_.clear();
             return fail(error, "copy out", e);
@@ -275,7 +383,9 @@ bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cu
     for (const RestoreSegment& s : segments) {
         const size_t n = s.bytes();
         if (n == 0) continue;
-        if (const cudaError_t e = cudaMemcpyAsync(spare_ + at, s.host, n, cudaMemcpyHostToDevice, stream); e != cudaSuccess) {
+        // a --checkpoint-pool-vram block is device memory: the copy into the spare is device-to-device
+        if (const cudaError_t e = cudaMemcpyAsync(spare_ + at, s.host, n,
+                host_range_on_device(s.host) ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, stream); e != cudaSuccess) {
             if (queued) (void) cudaStreamSynchronize(stream);
             return fail(error, "copy in", e);
         }

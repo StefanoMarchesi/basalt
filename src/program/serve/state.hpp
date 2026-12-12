@@ -319,6 +319,9 @@ public:
     std::vector<ConvCheckpoint> checks{};
     /// The checkpoint save in flight (see ckd_finish).  Declared after `checks`: its wait runs before their bytes are freed.
     basalt::core::CheckpointDeferral ckd{};
+    /// A --checkpoint-pool-vram checkpoint's running-state head on its way to the model's host-side read
+    /// (running_restored): the pool's bytes are device memory, the head comes back here (checkpoint_head_out).
+    std::vector<uint8_t> ckd_head{};
     /// A model split across two cards: the second card's part of that save, on its device.
     basalt::core::CheckpointDeferral ckd_peer{};
     int ckd_peer_dev = -1;

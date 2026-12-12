@@ -1,3 +1,4 @@
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -12,6 +13,7 @@
 #include "window_rows.hpp"
 #include "late_bytes.hpp"
 #include "context.hpp"
+#include "helpers.hpp"
 #include "pin_plan.hpp"
 #include "split_budget.hpp"
 #include <chrono>
@@ -46,6 +48,32 @@ int cache_size(Context& context) {
     auto& native_head = *context.native_head;
     auto& mtp_head = *context.mtp_head;
 
+    // --checkpoint-pool-vram: the checkpoint pool is device memory (cudaMalloc), reserved here - before the expert
+    // cache (and a dense model's KV pool) sizes itself from the card's free memory - so the cache plans beside it.
+    // Refused with a conversation tier on (a disk write reads the checkpoint's bytes on the CPU) and past one card.
+    if (o.serve && o.prompt_cache > 0 && o.checkpoint_pool_vram) {
+        if (o.conversation_cache_disk_mib > 0 || o.conversation_cache_mib > 0)
+            return fatal_start_error("--checkpoint-pool-vram needs the conversation tiers off "
+                                     "(--conversation-cache-disk-mib 0 and --conversation-cache-mib 0): a parked "
+                                     "conversation's bytes leave the host only when no tier reads them on the CPU");
+        if (o.peer_device >= 1 || !stages.empty())
+            return fatal_start_error("--checkpoint-pool-vram works on one card: a layer split or a peer card's "
+                                     "checkpoints hold parts no single pool block is sized for");
+        const uint64_t bytes = basalt::core::conversation_checkpoint_bytes(ss, g) + basalt::core::kRunningHeadBytes;
+        const size_t pool = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
+                                                                          o.prompt_cache, o.batch);
+        if (pool == 0)
+            return fatal_start_error("--checkpoint-pool-mib " + std::to_string(o.checkpoint_pool_mib) +
+                                     " fits fewer than two checkpoints of this model (" +
+                                     std::to_string((bytes + (1u << 20) - 1) >> 20) +
+                                     " MiB each): raise it, or turn checkpoints off with --prompt-cache 0");
+        std::string pe;
+        if (!basalt::core::checkpoint_pool_reserve_vram(bytes, pool + 1, pe))
+            return fatal_start_error(pe + vram_free_note());
+        basalt::log::info("basalt generate", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB "
+                          "reserved in the card's memory (VRAM, before the cache is sized)",
+                          pool, (double) bytes / 1048576.0, (double) (bytes * (pool + 1)) / 1048576.0);
+    }
     if (g.dense()) {
         // A dense model has no expert cache, and so none of what lives in its tail (elastic KV, the prompt path's and the image
         // encoder's loans): they have VRAM of their own.  Only the hyper-connection copies are made before the late allocations.

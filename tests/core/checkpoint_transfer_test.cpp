@@ -219,6 +219,48 @@ int main() {
         check(b_d.read() == std::vector<uint8_t>(host.begin() + (std::ptrdiff_t) b_at, host.end()),
               "copy in restores the fourth card");
     }
+    // adopting a checkpoint into a request's chain (the serve path adopts a slot's or a parked conversation's
+    // checkpoints): from host bytes the state moves by the same memcpy the vector copy did.  These objects stay in
+    // scope to the end of main: their pooled blocks must stay taken, so the device case below finds no free host block.
+    ConversationCheckpoint src;
+    src.source = ConversationCheckpoint::kPeriodic;
+    src.ids = {1, 2, 3};
+    src.imgs.push_back({42, 7});
+    src.used = 42;
+    src.state_a.resize(total);
+    d.fill(1);
+    check(checkpoint_copy_out({{src.state_a.data(), d.regions()}}, nullptr, err), "copy out into the bytes to adopt");
+    ConversationCheckpoint dst;
+    check(checkpoint_adopt(dst, src, err), "adopt from host bytes");
+    check(dst.source == src.source && dst.ids == src.ids && dst.imgs == src.imgs && dst.used == src.used,
+          "the tokens, images, source and LRU stamp are adopted");
+    check(!host_range_on_device(dst.state_a.data()), "the adopted host bytes stay host");
+    check(std::equal(dst.state_a.begin(), dst.state_a.end(), original.begin()), "the adopted bytes are the device state");
+    std::vector<ConversationCheckpoint> chain_src{src}, chain_dst;
+    check(checkpoint_adopt_chain(chain_dst, chain_src, err), "adopt a one-checkpoint chain");
+    check(chain_dst.size() == 1 && chain_dst[0].ids == src.ids &&
+          std::equal(chain_dst[0].state_a.begin(), chain_dst[0].state_a.end(), original.begin()),
+          "the chain's adopted bytes are the device state");
+
+    {   // the same adoption on a --checkpoint-pool-vram block: every pooled host block is taken (a, b, c above and the
+        // ones kept alive), so the allocator hands out a device block and the bytes must move by a device copy - a CPU
+        // read of it is the crash this must not have.  Last: reserve_vram puts device blocks in the shared pool.
+        check(checkpoint_pool_reserve_vram(total, 2, err), "reserve the device pool");
+        ConversationCheckpoint src_dev;
+        src_dev.source = ConversationCheckpoint::kPeriodic;
+        src_dev.ids = {1, 2, 3};
+        src_dev.used = 42;
+        src_dev.state_a.resize(total);
+        check(host_range_on_device(src_dev.state_a.data()), "the pool hands out a device block");
+        d.fill(1);
+        check(checkpoint_copy_out({{src_dev.state_a.data(), d.regions()}}, nullptr, err), "copy out into the device block");
+        ConversationCheckpoint dst_dev;
+        check(checkpoint_adopt(dst_dev, src_dev, err), "adopt from a device block");
+        check(host_range_on_device(dst_dev.state_a.data()), "the adopted bytes stay a device block");
+        std::vector<uint8_t> back(total);
+        cuda_check(cudaMemcpy(back.data(), dst_dev.state_a.data(), total, cudaMemcpyDeviceToHost));
+        check(std::equal(back.begin(), back.end(), original.begin()), "the adopted device bytes are the device state");
+    }
     cudaStreamDestroy(work);
     std::printf("checkpoint_transfer_test: %d checks passed\n", checks);
     return 0;

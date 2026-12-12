@@ -29,6 +29,13 @@ basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::C
         skip += basalt::core::RunningState::sum(later.regions);
         ++fi;
     }
+    // the model reads the head from host bytes: a --checkpoint-pool-vram checkpoint's head comes back first
+    if (basalt::core::host_range_on_device(from.data())) {
+        if (ckd_head.size() < rs.head.size()) ckd_head.resize(rs.head.size());
+        if (!basalt::core::checkpoint_head_out(from, ckd_head.data(), rs.head.size(), e))
+            return {basalt::model::Status::Error, e};
+        return session().running_restored(pos, ckd_head.data());
+    }
     return session().running_restored(pos, from.data());
 }
 
@@ -65,7 +72,16 @@ bool SessionRuntime::reserve_checkpoints() {
         pool = fit > 1 ? (size_t) std::min<uint64_t>(asked, fit - 1) : 0;
     }
     size_t pinned = 0;
-    if (pool < 2) {
+    if (o.checkpoint_pool_vram) {
+        // The load reserved the pool in device memory (checkpoint_pool_reserve_vram, before the expert cache was
+        // sized): no host blocks and no RAM budget to fit one in - the chains trim by check_pool x check_bytes as
+        // they trim a host pool's.
+        check_pool = pool = asked;
+        pinned = bytes * (pool + 1);
+        basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB "
+                          "of the card's memory (VRAM)",
+                          check_pool, (double) bytes / 1048576.0, (double) pinned / 1048576.0);
+    } else if (pool < 2) {
         basalt::log::warn("basalt serve", "checkpoint pool off: %llu MiB of host RAM free, %.1f MiB per "
                            "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
                            "fewer than two with the load's headroom",

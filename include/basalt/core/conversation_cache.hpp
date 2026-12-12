@@ -50,6 +50,11 @@ struct HostRangeLock {
 /// Windows), through the platform helper: a range the OS refuses is ordinary memory, not an error.
 extern const HostRangeLock kMlockRange;
 
+/// Frees a pool block that lives in device memory (--checkpoint-pool-vram's `reserve_device` blocks); supplied by the
+/// code that owns the GPU runtime when it reserves them, null (the default) when every block is host memory, and then a device block is a
+/// fault the pool cannot free.
+inline void (*kCheckpointBlockFree)(void*) = nullptr;
+
 /// Byte storage for a checkpoint's running state.  Large blocks go back to a small shared pool instead of the OS and
 /// are handed out again without being zeroed: a fresh block of this size costs more in page faults and zero-fill
 /// than the device copy into it, and a checkpoint is saved on the request path.  A server reserves the blocks its
@@ -181,6 +186,18 @@ struct PooledAlloc {
         }
         return true;
     }
+    /// Hands `blocks` (device memory of `bytes` each, already allocated by the code that owns the GPU runtime, as
+    /// --checkpoint-pool-vram reserves them) to the pool as reserved blocks: checkpoints take them like the host ones,
+    /// and `kCheckpointBlockFree` frees one when the pool drops it.
+    static void reserve_device(const std::vector<void*>& blocks, size_t bytes) {
+        Pool& p = pool();
+        std::lock_guard<std::mutex> lk(p.mu);
+        for (void* b : blocks) {
+            p.blocks.push_back({b, bytes});
+            p.reserved.emplace(b, bytes);
+            p.device.insert(b);
+        }
+    }
     /// Frees the blocks the pool keeps beyond the reserved ones; returns their bytes.
     static size_t release_pooled() {
         Pool& p = pool();
@@ -225,6 +242,7 @@ private:
         size_t locked_total = 0;
         std::map<void*, size_t> reserved;   // the blocks reserved for checkpoints: always kept, never freed
         std::map<void*, size_t> out;        // pieces handed out, by their bytes, where those differ from what was asked
+        std::set<void*> device;             // the reserved blocks that are device memory (--checkpoint-pool-vram)
     };
     /// The entry of `m` (a block start -> its bytes) whose block holds `ptr`, else null.
     template <class V>
@@ -243,6 +261,11 @@ private:
             it->second.first->unpin(ptr);
             p.locked_total -= it->second.second;
             p.locked.erase(it);
+        }
+        if (kCheckpointBlockFree != nullptr && p.device.count(ptr) != 0) {
+            p.device.erase(ptr);
+            kCheckpointBlockFree(ptr);
+            return;
         }
         ::operator delete(ptr, std::align_val_t(kAlign));
     }

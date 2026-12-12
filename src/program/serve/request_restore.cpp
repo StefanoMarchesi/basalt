@@ -416,12 +416,17 @@ Flow Request::restore() {
         } else {
             runtime_.checks.clear();   // the main session's checkpoints were of the conversation it held before
             runtime_.conversations->limit_reuse(0);   // its cells now hold the slot's conversation, not the retained buffers'
+            std::string ce;   // the error of a checkpoint adoption below
             // a read that gave way, the same request again (into its own slot): on with it - its segments and
             // checkpoints as if it had not stopped
             if (slot_ck == nullptr && runtime_.bs[(size_t) slot_source].partial && runtime_.admit_slot == slot_source) {
                 resumed_from0 = runtime_.bs[(size_t) slot_source].partial_from0;
                 resumed_chunk = runtime_.bs[(size_t) slot_source].partial_chunk;
-                for (const ConvCheckpoint& c : runtime_.bs[(size_t) slot_source].checks) runtime_.checks.push_back(c);
+                // the chain's bytes move with a device-aware copy: a --checkpoint-pool-vram block is device memory,
+                // and the request continues without the checkpoints if one cannot be adopted
+                if (!basalt::core::checkpoint_adopt_chain(runtime_.checks, runtime_.bs[(size_t) slot_source].checks, ce))
+                    basalt::log::warn("basalt batch", "slot %d's checkpoints could not be adopted (%s); the "
+                                 "conversation is read again if it comes back", slot_source, ce.c_str());
                 runtime_.bs[(size_t) slot_source].partial = false;
             }
             // the slot's root comes along (slot_root_checkpoint), ahead of the point the resume starts at; a read
@@ -437,14 +442,27 @@ Flow Request::restore() {
                         return basalt::core::conversation_ids_equal(a, n_ids, b);
                     });
                 if (root < chain.size()) {
-                    runtime_.checks.push_back(chain[root]);
-                    runtime_.checks.back().used = ++runtime_.check_clock;
+                    ConvCheckpoint root_c;
+                    if (basalt::core::checkpoint_adopt(root_c, chain[root], ce)) {
+                        root_c.used = ++runtime_.check_clock;
+                        runtime_.checks.push_back(std::move(root_c));
+                    } else {
+                        basalt::log::warn("basalt batch", "slot %d's root checkpoint could not be adopted (%s); the "
+                                     "request continues without it", slot_source, ce.c_str());
+                    }
                 }
             }
             if (slot_ck != nullptr) {
                 runtime_.live = slot_ck->ids;
-                runtime_.checks.push_back(*slot_ck);   // the main session's chain has it now
-                runtime_.checks.back().used = ++runtime_.check_clock;
+                ConvCheckpoint ck_c;
+                if (basalt::core::checkpoint_adopt(ck_c, *slot_ck, ce)) {
+                    runtime_.checks.push_back(std::move(ck_c));   // the main session's chain has it now
+                    runtime_.checks.back().used = ++runtime_.check_clock;
+                } else {
+                    basalt::log::warn("basalt batch", "slot %d's turn checkpoint could not be adopted (%s); the "
+                                 "request reads its prompt from the start if it does not mount", slot_source,
+                                 ce.c_str());
+                }
             } else {
                 runtime_.live = runtime_.bs[(size_t) slot_source].ids;
             }
@@ -473,8 +491,16 @@ Flow Request::restore() {
         runtime_.live = incoming->live.ids;
         runtime_.live_imgs = incoming->live.imgs;
         runtime_.checks.clear();
-        for (const ConvCheckpoint& c : incoming->checkpoints)
-            if ((int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
+        std::string ce;
+        for (const ConvCheckpoint& c : incoming->checkpoints) {
+            if ((int64_t) c.ids.size() > in_tokens) continue;
+            ConvCheckpoint ck_c;
+            if (basalt::core::checkpoint_adopt(ck_c, c, ce))
+                runtime_.checks.push_back(std::move(ck_c));
+            else
+                basalt::log::warn("basalt serve", "a parked conversation's checkpoint could not be adopted (%s); the "
+                             "request continues without it", ce.c_str());
+        }
         runtime_.cvec_cached = incoming->cvec;
         resume = in_tokens;
         from_live = in_live;

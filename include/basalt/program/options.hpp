@@ -183,6 +183,10 @@ struct CommonOptions {
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
     int64_t checkpoint_pool_mib = model::flag_default::checkpoint_pool_mib;
+    /// --serve (opt-in): the checkpoint pool is device memory (cudaMalloc in the card's carve-out) instead of
+    /// page-locked host RAM: saves and restores copy device-to-device and the pool's bytes leave the host.  Refused
+    /// with a conversation tier on (a disk write reads the checkpoint's bytes on the CPU) and past one card.
+    bool checkpoint_pool_vram = false;
     int64_t conversation_cache_prefault_mib = model::flag_default::conversation_cache_prefault_mib;   // diagnostic bounded background park allocation
     int64_t conversation_cache_mib = model::flag_default::conversation_cache_mib;   // opt-in host RAM for independent conversations
     int conversation_cache_slots = model::flag_default::conversation_cache_slots;

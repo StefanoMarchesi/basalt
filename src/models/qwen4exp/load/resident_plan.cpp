@@ -180,7 +180,9 @@ int resident_plan(Context& context) {
                 for (int b = 0; ok && b < 2; ++b)
                     ok = basalt::core::host_plan((size_t) chunk_max * (size_t) (g.hc * g.n_embd) * sizeof(float));
         }
-        if (ok && o.serve && o.prompt_cache > 0) {
+        // --checkpoint-pool-vram reserved the pool in device memory before the cache was sized (cache_size.cpp): no
+        // host blocks to reserve here.
+        if (ok && o.serve && o.prompt_cache > 0 && !o.checkpoint_pool_vram) {
             uint64_t bytes = 0;   // a checkpoint: every stage's part
             std::vector<uint64_t> parts;
             checkpoint_parts(g, ss, stages, bytes, parts);

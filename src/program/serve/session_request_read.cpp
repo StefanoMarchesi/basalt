@@ -163,7 +163,9 @@ Flow SessionRequest::read_to(int64_t to) {
         sl.partial_imgs = runtime_.req_imgs;
         sl.cvec = runtime_.cvec_cached;
         sl.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
-        sl.checks = runtime_.checks;
+        std::string ce;
+        if (!basalt::core::checkpoint_adopt_chain(sl.checks, runtime_.checks, ce))
+            basalt::log::warn("basalt batch", "the prompt read gives way: the slot could not keep the checkpoints (%s)", ce.c_str());
         runtime_.live = sl.ids;
         runtime_.live_imgs = sl.imgs;
         runtime_.live_ok = true;
@@ -462,7 +464,9 @@ bool SessionRequest::yield_admission() {
     sb.partial_from0 = read_from == 0 || resumed_from0;
     sb.partial_prompt = ids32;
     sb.partial_imgs = runtime_.req_imgs;
-    sb.checks = runtime_.checks;
+    std::string ce;
+    if (!basalt::core::checkpoint_adopt_chain(sb.checks, runtime_.checks, ce))
+        basalt::log::warn("basalt serve", "the read gives way: the slot could not keep the checkpoints (%s)", ce.c_str());
     sb.idle_busy = runtime_.busy_now();
     sb.idle_wall = Clock::now();
     if (b == 0 && runtime_.slot0_solo()) {

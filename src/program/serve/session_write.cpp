@@ -457,8 +457,9 @@ basalt::model::Result SessionRuntime::save_running_now(basalt::core::CheckpointB
     basalt::core::RunningState rs;
     if (const basalt::model::Result r = session().running_state(pos, true, rs); !r.ok()) return r;
     to.resize(rs.bytes());
-    std::memcpy(to.data(), rs.head.data(), rs.head.size());
     std::string e;
+    if (!basalt::core::checkpoint_head_in(to, rs.head.data(), rs.head.size(), e))
+        return {basalt::model::Status::Error, e};
     if (!basalt::core::running_copy_out(rs, to.data(), e)) return {basalt::model::Status::Error, e};
     return {};
 }
