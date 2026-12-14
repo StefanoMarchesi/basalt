@@ -264,6 +264,7 @@ When `conversation-cache-mib` is enabled, every parked conversation counts towar
 | `vision-exe` | entry or engine | path | none | The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary. |
 | `vision-max-pixels` | entry or engine | `0` (off) or `1024` to `67108864` | `0` (off) | Scale images larger than `N` pixels down proportionally before encoding (needs Pillow); images at or below `N` pass through unchanged. The 64-megapixel pre-decode limit still applies. [running](../running.md#vision---vision) |
 | `media-cache` | entry or engine | switch | off | With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it. |
+| `vision-idle-s` | entry or engine | integer (seconds) | 0 (off) | With `vision: dynamic`, the engine's image encoder is not loaded at the start: the first image's request loads it (about 2 s for that request) and the weights leave the pinned RAM after this many seconds without images. |
 | `image-url-host` | server | `HOST` or `HOST:PORT`, repeatable | none | Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md) |
 | `image-dir` | server | directory, repeatable | none | Allow image files under this directory from other machines. [image sources](image-sources.md) |
 | `image-remote-only` | server | switch | off | Treat this machine's requests as remote too. [image sources](image-sources.md) |
