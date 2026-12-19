@@ -94,9 +94,8 @@ struct CommonOptions {
     /// a request that sets one of them to more than off is refused, naming the flag.
     bool more_samplers = false;
     int64_t kv_floor = 0;              ///< --kv-pool: 0 (on) the KV pool grows and shrinks with its conversations; N tokens (or core::kKvFloorFull) of it are held from start and never trimmed
-    /// --embedding-gpu (qwen4exp, one GPU): the token embedding (Q8_0, 515 MiB for Qwen4-35B-A3B) on the main card
-    /// instead of page-locked RAM. On an integrated GPU with its own memory (RTX Spark N1X under Windows) that gives
-    /// the system its RAM back; on a discrete card it costs VRAM for nothing.
+    /// --embedding-gpu (one GPU): the token embedding on the main card instead of page-locked RAM. On an integrated
+    /// GPU with memory of its own that gives the system its RAM back; on a discrete card it costs VRAM for nothing.
     bool embedding_gpu = false;
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
