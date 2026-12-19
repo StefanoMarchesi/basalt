@@ -281,6 +281,17 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer)
         return fail("a second card runs in --gpu-mode peer only");
+    bool exl3 = false;
+    ex_layouts_.clear();
+    for (const ExpertLayer& el : pack_.experts) {
+        ex_layouts_.push_back(mistral5::expert_layout(g, el));
+        exl3 = exl3 || expert_layer_exl3(el);
+    }
+    // the second card's kernels and its card-to-card exchange run MXFP4 experts only
+    if (exl3 && req.gpus.cards.size() > 1) return fail("EXL3 experts run on one card: drop the second card from --gpu");
+    if (exl3)
+        basalt::log::info("basalt mistral5", "EXL3 experts: prompts read in decode windows (the prompt path runs MXFP4 "
+                                             "experts only)");
     desc_.arch = "mistral5";
     desc_.n_layers = (int64_t) g.blocks.size();
     desc_.n_embd = g.n_embd;
@@ -374,9 +385,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
-    for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
-            return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+    for (size_t l = 0; l < pack_.experts.size(); ++l)
+        if (pack_.experts[l].blob_bytes != ex_layouts_[l].bytes)
+            return fail("experts.layout: layer " + std::to_string(l) + "'s blob is not a gateless expert of its types at the "
+                        "geometry");
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
@@ -420,10 +432,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
-    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (MXFP4) %.2f GiB on the cards (%lld of %d a layer), "
+    const bool mxfp4 = !std::all_of(pack_.experts.begin(), pack_.experts.end(), expert_layer_exl3);
+    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (%s) %.2f GiB on the cards (%lld of %d a layer), "
                       "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
-                      (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
-                      (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
+                      (double) weight_bytes_ / (double) kGiB, exl3 ? (mxfp4 ? "MXFP4, EXL3" : "EXL3") : "MXFP4",
+                      (double) on_card / (double) kGiB, (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
                       kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};

@@ -65,7 +65,8 @@ struct TierExperts::Impl {
     int32_t* ids_dev = nullptr;
     float* out_m = nullptr;
     float* out_dev = nullptr;
-    uint8_t* acts = nullptr;             // [rows_cap][kNativeActBytes]
+    uint8_t* acts = nullptr;             // [rows_cap][act_stride]
+    size_t act_stride = 0;               // a row's activation: the widest layer's (an EXL3 layer's is its floats)
     std::vector<uint8_t> quant;          // [rows_cap] a row with a pair off the card
     std::vector<int32_t> uniq;           // [pairs] a layer's distinct choices
     std::vector<cpu::ExpertJobMulti> jobs;
@@ -143,13 +144,13 @@ struct TierExperts::Impl {
                 jobs[(size_t) j].blob = blob[base + e];
             }
             cpu::ExpertJobMulti& job = jobs[(size_t) j];
-            job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
+            job.nact[job.nt] = acts + (size_t) r * act_stride;
             job.out[job.nt++] = out_m + (size_t) p * width;
             quant[(size_t) r] = 1;
         }
         const cpu::NativeFmt& f = tier->fmt(layer);
         for (int r = 0; r < rows; ++r)
-            if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
+            if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * act_stride);
         if (nj > 0) {
             tier->pool()->start_split_multi_native(f, jobs.data(), nj);
             tier->pool()->finish_split_multi_native();
@@ -342,7 +343,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
-    p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * cpu::kNativeActBytes, 64);
+    p.act_stride = cpu::kNativeActBytes;
+    for (int l = 0; l < n_layers; ++l) p.act_stride = std::max(p.act_stride, tier.fmt(l).act_bytes);
+    p.act_stride = (p.act_stride + 63) / 64 * 64;
+    p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * p.act_stride, 64);
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
     if (!p.acts || cudaMalloc(&p.d_tab, 2 * tab_n * sizeof(unsigned long long)) != cudaSuccess ||
         cudaHostAlloc((void**) &p.h_tab, 2 * tab_n * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||

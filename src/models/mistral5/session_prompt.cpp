@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace basalt::models::mistral5 {
 
@@ -114,8 +115,10 @@ bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); 
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
+// The prompt path's products run MXFP4 experts only: a pack with EXL3 experts reads every prompt in windows.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
+    if (g_.exl3_experts) return std::numeric_limits<int>::max();
     return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
 }
 

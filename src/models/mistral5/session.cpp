@@ -7,6 +7,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/expert_plan.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "models/mistral5/experts.hpp"
@@ -63,9 +64,13 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.ex_dst = (int32_t*) a((size_t) P * 4);
     w.ex_tok = (int32_t*) a((size_t) P * 4);
     {
-        bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
-        bk::native_expert_gateless(L, g.clamp);
-        w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
+        // a window's, for the layer kind that needs the most (an EXL3 layer's scratch does not depend on its bitrate)
+        size_t scr = bk::native_expert_scratch_bytes(expert_layout(g, ExpertLayer{39, 39}), RW * g.n_used);
+        if (g.exl3_experts) {
+            const int t = bk::cpu::kExl3TypeBase + 6;
+            scr = std::max(scr, bk::native_expert_scratch_bytes(expert_layout(g, ExpertLayer{t, t}), RW * g.n_used));
+        }
+        w.ex_scr = a(scr);
     }
     w.ex_rows = f(P * g.n_latent);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)

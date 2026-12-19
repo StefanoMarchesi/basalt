@@ -95,6 +95,8 @@ public:
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
+    /// Expert layer l's grouped-kernel layout (pack.hpp expert_layout).
+    const kernels::NativeExpertLayout& expert_layout(int l) const { return ex_layouts_[(size_t) l]; }
     const std::vector<BlockWeights>& blocks() const { return blocks_; }
     const MtpWeights* mtp() const { return mtp_ ? &mtp_w_ : nullptr; }
     const uint16_t* embedding() const { return embd_dev_; }
@@ -157,6 +159,7 @@ private:
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
 
     Pack pack_;
+    std::vector<kernels::NativeExpertLayout> ex_layouts_;
     model::ModelDesc desc_;
     model::LoadRequest flags_;
     std::vector<BlockWeights> blocks_;

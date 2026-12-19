@@ -74,3 +74,24 @@ two JSON files against `meta`, the tensor table against the converter's plan of 
 repeated from the release (the roundings are deterministic) and compared byte for byte, the experts layout, and the
 tokenizer sections. It exits 0 when everything agrees. `tools/convert/test_checkpoint_mistral5.py` converts and verifies a
 small synthetic release and shows that a flipped byte in any section kind is refused.
+
+## Mistral 5 Nano EXL3 pack
+
+From an ExLlamaV3 checkpoint of the same release: the routed experts of the 28 MoE layers and of the MTP block keep their
+trellis words and fp16 `suh` / `svh` vectors; every other section is the MXFP4 pack's, copied byte for byte.
+
+```sh
+python3 tools/convert/convert.py --sections-from Mistral-5-Nano-Preview-MXFP4.basalt --exl3 DIR --out Mistral-5-Nano-EXL3.basalt
+```
+
+The checkpoint's `config.json` must name the base pack's model (layer pattern, widths, vocabulary size, expert count, top-k,
+expert width, latent width and clamp). An expert's blob is `[up | down | suh_u svh_u suh_d svh_d]` (there is no gate
+matrix); a layer's up and down each have one bitrate, and `experts.layout` names them as types 160 + 2 K, so one pack may hold
+layers of different bitrates. `--dense-q8-0`, `--ngram-from-base` and `--chat-template` are refused for this pack.
+
+What the engine runs from it today:
+
+- One card only: a second card (`--gpu-mode peer`) is refused.
+- Decode, the MTP drafter and experts the CPU computes read the EXL3 bytes; their activations are the FP32 rows, not q8_1.
+- Prompts are read in decode windows, because the prompt path runs MXFP4 experts only, so a long prompt reads slower than
+  with the MXFP4 pack.

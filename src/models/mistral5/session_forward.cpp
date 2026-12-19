@@ -295,13 +295,14 @@ void Session::decode_send(Work& w, const MoeWeights& mw, int rows, bool ring) {
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows) {
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
-    bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
+    // an EXL3 layer transforms the latent rows per expert and reads them as floats; an MXFP4 layer reads their q8_1 codes
+    const bool floats = expert_layer_exl3(m_.pack().experts[(size_t) mw.layer]);
+    if (!floats) bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
     bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
-    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
-    bk::native_expert_gateless(L, g_.clamp);
     const int pairs = rows * k;
-    bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
-                              w.ex_scr, w.ex_rows, stream_);
+    bk::native_expert_grouped(m_.expert_layout(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok,
+                              std::min(pairs, g_.n_expert), pairs, floats ? (const void*) w.lat : (const void*) w.exq, w.ex_scr,
+                              w.ex_rows, stream_);
 }
 
 // A window's squared ReLU in place, its q8_1 codes in w.xq for the product after it.
