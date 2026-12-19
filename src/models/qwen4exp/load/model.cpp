@@ -1,4 +1,5 @@
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "models/qwen4exp/meta.hpp"
@@ -77,11 +78,18 @@ int model(Context& context) {
             return 2;
         }
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.native_shards, g.n_embd, 248320, o.embedding_gpu, reads, err)) {
+        const bool requested_mapping = core::exp_flag("qwen_mmap_embedding", 0) != 0;
+        const bool file_backed = requested_mapping && o.gpus.cards.size() <= 1 && core::qwen_file_mapping_supported();
+        if (requested_mapping && !file_backed)
+            basalt::log::warn("basalt generate", "file-backed embedding requires one integrated GPU with host page tables");
+        if (!native_embed.load(o.native_shards, g.n_embd, 248320, o.embedding_gpu, reads, err, file_backed)) {
             return fatal_start_error(err);
         }
         basalt::core::set_native_embed(&native_embed);
-        if (o.embedding_gpu)
+        if (native_embed.file_backed())
+            basalt::log::info("basalt generate", "token embedding %s from file mapping (%.0f MiB)",
+                              basalt::ggml_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0);
+        else if (o.embedding_gpu)
             basalt::log::info("basalt generate", "%s %s (largest blob %.2f MB), token embedding "
                                  "%s in VRAM (%.0f MiB, --embedding-gpu, %.1f s)",
                          o.model.c_str(), g.dense() ? "dense, no experts" : "experts", (double) basalt::kernels::cpu::expert_layout().max_blob / 1e6,

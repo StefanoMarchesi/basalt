@@ -25,6 +25,8 @@
 // or the main sequence).  Every call runs on the stream it is given.
 #pragma once
 
+#include "basalt/platform/mapped_file.hpp"
+
 #include "basalt/kernels/q8_mma.hpp"
 
 #include "basalt/core/gpu_wait.hpp"
@@ -223,6 +225,7 @@ private:
     // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables in mapped host memory)
     const int32_t* col_of_ = nullptr;
     const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
+    platform::MappedFile selector_file_;
     void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned
     bool map_selector_codebooks(const uint16_t* pred, const uint16_t* succ, size_t bytes);
     bool shortlist_selector(const uint16_t* pred, const uint16_t* succ, const std::vector<int32_t>& listed,

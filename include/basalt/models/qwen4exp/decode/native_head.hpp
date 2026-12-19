@@ -2,8 +2,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace basalt { class GgufModel; }
 
 namespace basalt::core {
 class LoadPlan;
@@ -89,14 +92,15 @@ private:
 /// table stays on the main card's VRAM instead: no host memory and no hot rows, every row already there.
 class NativeEmbed {
 public:
-    NativeEmbed() = default;
+    NativeEmbed();
     ~NativeEmbed();
     NativeEmbed(const NativeEmbed&) = delete;
     NativeEmbed& operator=(const NativeEmbed&) = delete;
     /// The table in pinned host memory (or VRAM) and its hot rows' copy, read in the caller's pass (`reads`);
     /// `on_gpu` (--embedding-gpu) puts the whole table on the main card's VRAM instead, with no hot rows.
     bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, bool on_gpu, LoadPlan& reads,
-              std::string& err);
+              std::string& err, bool file_backed = false);
+    bool file_backed() const { return bool(mapping_); }
     /// Rows for device token ids.
     void gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const;
     /// One row for a host token id.
@@ -109,6 +113,7 @@ public:
     static constexpr int64_t kHotRows = 8192;
 
 private:
+    std::unique_ptr<GgufModel> mapping_;
     void* host_ = nullptr;
     const void* dev_ = nullptr;
     void* hot_ = nullptr;
@@ -119,6 +124,8 @@ private:
     int64_t n_embd_ = 0, n_vocab_ = 0;
     int type_ = -1;
 };
+/// Whether the integrated device can read files mapped through the host page tables.
+bool qwen_file_mapping_supported();
 void set_native_embed(const NativeEmbed* e);
 const NativeEmbed* native_embed();
 

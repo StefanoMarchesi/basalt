@@ -2,6 +2,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -248,16 +249,31 @@ const NativeEmbed* g_embed = nullptr;
 void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
+/// Whether kernels can read ordinary host file mappings on this integrated device.
+bool qwen_file_mapping_supported() {
+    if (!current_device_integrated()) return false;
+    int device = 0, pageable = 0, host_tables = 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&host_tables, cudaDevAttrPageableMemoryAccessUsesHostPageTables, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return pageable != 0 && host_tables != 0;
+}
+
+NativeEmbed::NativeEmbed() = default;
+
 NativeEmbed::~NativeEmbed() {
     if (hot_) cudaFree(hot_);
     if (host_) cudaFreeHost(host_);
-    else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM table: --embedding-gpu, or the fallback below
+    else if (dev_ && !mapping_) cudaFree(const_cast<void*>(dev_));   // the VRAM table: --embedding-gpu, or the fallback below
 }
 
 bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, bool on_gpu, LoadPlan& reads,
-                       std::string& err) {
+                       std::string& err, bool file_backed) {
     try {
-        const basalt::GgufModel model(shards);
+        basalt::GgufModel model(shards);
         err = basalt::model::check_architecture(model.meta());
         if (!err.empty()) { err = "native embedding: " + err; return false; }
         size_t at = 0;
@@ -278,6 +294,15 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             bytes_ = 0;
             return false;
         }
+        type_ = (int) t->type;
+        n_embd_ = n_embd;
+        n_vocab_ = n_vocab;
+        if (file_backed) {
+            dev_ = gguf.tensor_data(*t);
+            mapping_ = std::make_unique<GgufModel>(std::move(model));
+            return true;
+        }
+
         LoadItem it;   // the table, read in the caller's pass
         it.file = reads.file(gguf.path());
         it.off = gguf.data_start() + t->offset;
@@ -340,9 +365,6 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                 cudaGetLastError();
             }
         }
-        type_ = (int) t->type;
-        n_embd_ = n_embd;
-        n_vocab_ = n_vocab;
         return true;
     } catch (const std::exception& e) {
         err = std::string("native embedding: ") + e.what();

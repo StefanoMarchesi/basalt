@@ -24,6 +24,7 @@
 #include <climits>
 #include <cstring>
 #include <optional>
+#include <optional>
 #include <vector>
 
 namespace basalt::core {
@@ -191,8 +192,20 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     n_embd_ = g.n_embd;
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
     const int NT = (int) c_.targets.size();
-    std::vector<uint8_t> host((size_t) section.bytes);
-    if (!read_range_at(section, 0, host.data(), section.bytes, err)) return false;
+    std::optional<platform::MappedFile> mapping;
+    if (core::exp_flag("dflash2_mmap_codebooks", 0) != 0) {
+        std::string why = "requires one integrated GPU with host page tables";
+        if (!mapped_shared && qwen_file_mapping_supported())
+            mapping = platform::MappedFile::open_ro(section.path, &why, {section.offset, section.bytes});
+        if (!mapping)
+            basalt::log::warn("basalt dflash2", "file-backed selector unavailable: %s", why.c_str());
+    }
+    std::vector<uint8_t> host;
+    if (!mapping) {
+        host.resize((size_t) section.bytes);
+        if (!read_range_at(section, 0, host.data(), section.bytes, err)) return false;
+    }
+    const uint8_t* source = mapping ? mapping->data() : host.data();
     bool ok = true;
     // a tensor's place in the section; `type` its stored type (BF16 when the record names none)
     auto find_as = [&](const std::string& name, int64_t elems, uint64_t& off, std::string& type) {
@@ -228,8 +241,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     const uint64_t table_bytes = (uint64_t) sel_rows_ * c_.rank * 2;
     uint64_t pred_off = 0, succ_off = 0;
     if (!find(pred_name, sel_rows_ * c_.rank, pred_off) || !find(succ_name, sel_rows_ * c_.rank, succ_off)) return false;
-    const auto* pred_data = reinterpret_cast<const uint16_t*>(host.data() + pred_off);
-    const auto* succ_data = reinterpret_cast<const uint16_t*>(host.data() + succ_off);
+    const auto* pred_data = reinterpret_cast<const uint16_t*>(source + pred_off);
+    const auto* succ_data = reinterpret_cast<const uint16_t*>(source + succ_off);
     const uint64_t cut[2] = {std::min(pred_off, succ_off), std::max(pred_off, succ_off)};   // in the section's order
     std::vector<int32_t> listed;
     // the shortlist keeps the device offsets past each cut aligned, and takes codebooks that do not overlap
@@ -237,7 +250,13 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
                      table_bytes % 256 == 0 && cut[0] + table_bytes <= cut[1];
     if (shortlist) {
         if (!dflash2_read_list(vocab_, sel_rows_, c_.top_k, listed, err)) return false;
-        if (!map_selector_codebooks(pred_data, succ_data, table_bytes)) {
+        if (mapping) {
+            selector_file_ = std::move(*mapping);
+            pred_all_ = pred_data;
+            succ_all_ = succ_data;
+            basalt::log::info("basalt dflash2", "selector codebooks from file mapping (%.1f MiB)",
+                              (double) (2 * table_bytes) / 1048576.0);
+        } else if (!map_selector_codebooks(pred_data, succ_data, table_bytes)) {
             basalt::log::warn("basalt dflash2", "selector codebooks could not be mapped; using device tables");
             shortlist = false;
         }
@@ -258,7 +277,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         const uint64_t to[3] = {cut[0], cut[1], section.bytes};
         for (int k = 0; ok && k < (shortlist ? 3 : 1); ++k) {
             const uint64_t a = shortlist ? from[k] : 0, z = shortlist ? to[k] : section.bytes;
-            ok = cudaMemcpy(w_ + dev_off(a), host.data() + a, z - a, cudaMemcpyHostToDevice) == cudaSuccess;
+            ok = cudaMemcpy(w_ + dev_off(a), source + a, z - a, cudaMemcpyHostToDevice) == cudaSuccess;
         }
         if (!ok) { err = "dflash2: the weights do not fit on the device"; return false; }
     }
@@ -271,7 +290,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         uint64_t off = 0;
         if (!find(name, elems, off)) return nullptr;
         std::vector<float> v((size_t) elems);
-        const uint16_t* src = (const uint16_t*) (host.data() + off);
+        const uint16_t* src = (const uint16_t*) (source + off);
         for (int64_t i = 0; i < elems; ++i) v[(size_t) i] = kernels::f32_from_bf16(src[i]);
         float* d = (float*) dev((size_t) elems * 4, ok);
         if (!ok || cudaMemcpy(d, v.data(), (size_t) elems * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
