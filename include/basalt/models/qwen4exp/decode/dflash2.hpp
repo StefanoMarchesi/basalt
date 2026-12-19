@@ -238,9 +238,10 @@ private:
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
     struct Lane {
         int rows = 0;      // tap rows: a commit's rows
+        int work_rows = 0; // rows processed per commit pass
         int kv_rows = 0;   // rows of kb and vb
         float* taps = nullptr;
-        void* act = nullptr;   // bf16 rows for the window gemm: `rows` x (targets * n_embd), lane 0's also a draft's rows
+        void* act = nullptr;   // bf16 rows for the window gemm: `work_rows` x (targets * n_embd), lane 0's also a draft's rows
         float *ctx = nullptr, *kb = nullptr, *vb = nullptr;   // kb / vb: the K and V rows of kv_layers' layers at once
         int32_t* pos3 = nullptr;
         int32_t* h_pos = nullptr;   // pinned, a ring of kStages * rows rows: the commits between two syncs fit in it
@@ -249,6 +250,7 @@ private:
     };
     static constexpr int kStages = 4;
     Lane lane_[2];
+    void commit_rows(Lane& lane, int sess, const float* taps, int rows, int64_t pos, cudaStream_t stream);
     int kv_layers(const Lane& ln, int T) const;
     void kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s) const;
     cudaStream_t own_ = nullptr;   // lane 1's stream

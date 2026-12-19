@@ -1,5 +1,6 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/pageable_gpu_mapping.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "models/qwen4exp/meta.hpp"
@@ -79,7 +80,7 @@ int model(Context& context) {
         }
         const auto embed_t0 = std::chrono::steady_clock::now();
         const bool requested_mapping = core::exp_flag("qwen_mmap_embedding", 0) != 0;
-        const bool file_backed = requested_mapping && o.gpus.cards.size() <= 1 && core::qwen_file_mapping_supported();
+        const bool file_backed = requested_mapping && o.gpus.cards.size() <= 1 && core::current_device_pageable_mapping();
         if (requested_mapping && !file_backed)
             basalt::log::warn("basalt generate", "file-backed embedding requires one integrated GPU with host page tables");
         if (!native_embed.load(o.native_shards, g.n_embd, 248320, o.embedding_gpu, reads, err, file_backed)) {

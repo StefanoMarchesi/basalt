@@ -2,7 +2,6 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/loader.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -248,19 +247,6 @@ const NativeEmbed* g_embed = nullptr;
 }
 void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
-
-/// Whether kernels can read ordinary host file mappings on this integrated device.
-bool qwen_file_mapping_supported() {
-    if (!current_device_integrated()) return false;
-    int device = 0, pageable = 0, host_tables = 0;
-    if (cudaGetDevice(&device) != cudaSuccess ||
-        cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, device) != cudaSuccess ||
-        cudaDeviceGetAttribute(&host_tables, cudaDevAttrPageableMemoryAccessUsesHostPageTables, device) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    return pageable != 0 && host_tables != 0;
-}
 
 NativeEmbed::NativeEmbed() = default;
 

@@ -124,8 +124,6 @@ private:
     int64_t n_embd_ = 0, n_vocab_ = 0;
     int type_ = -1;
 };
-/// Whether the integrated device can read files mapped through the host page tables.
-bool qwen_file_mapping_supported();
 void set_native_embed(const NativeEmbed* e);
 const NativeEmbed* native_embed();
 

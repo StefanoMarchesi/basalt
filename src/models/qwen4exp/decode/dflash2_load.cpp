@@ -5,6 +5,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/pageable_gpu_mapping.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -36,19 +37,26 @@ namespace {
 // widest of a commit's packed taps and a draft's rows (its normed input, attention output and SwiGLU rows); kv: the K (and
 // V) rows kv_layers' layers take at once, or a draft's.
 struct LaneSize {
-    int64_t rows = 0, act = 0, kv = 0;
+    int64_t rows = 0, work_rows = 0, act = 0, kv = 0;
 };
-LaneSize lane_size(const Dflash2Config& c, int64_t n_embd, int64_t rows, int64_t draft_rows) {
+LaneSize lane_size(const Dflash2Config& c, int64_t n_embd, int64_t rows, int64_t draft_rows, int64_t work_rows = 0) {
     const int64_t NT = (int64_t) c.targets.size(), AQ = (int64_t) c.n_head * c.head_dim;
     LaneSize z;
     z.rows = rows;
-    z.act = std::max(rows * NT * n_embd, draft_rows * std::max({n_embd, AQ, (int64_t) c.ff}));
-    z.kv = std::max(draft_rows, std::min((int64_t) c.layers * rows, (int64_t) Dflash2Drafter::kTapRows));
+    z.work_rows = work_rows > 0 ? work_rows : rows;
+    z.act = std::max(z.work_rows * NT * n_embd, draft_rows * std::max({n_embd, AQ, (int64_t) c.ff}));
+    z.kv = std::max(draft_rows, std::min((int64_t) c.layers * z.work_rows, (int64_t) Dflash2Drafter::kTapRows));
     return z;
 }
 uint64_t lane_bytes(const Dflash2Config& c, int64_t n_embd, const LaneSize& z) {
     const int64_t NT = (int64_t) c.targets.size(), KV = (int64_t) c.n_kv * c.head_dim;
-    return (uint64_t) (z.rows * NT * n_embd * 4 + z.act * 2 + z.rows * n_embd * 4 + 2 * z.kv * KV * 4 + z.rows * 3 * 4);
+    return (uint64_t) (z.rows * NT * n_embd * 4 + z.act * 2 + z.work_rows * n_embd * 4 + 2 * z.kv * KV * 4 + z.work_rows * 3 * 4);
+}
+
+// Only commit scratch is sized in passes. The prompt still captures all the rows in the drafter's context.
+int prefill_work_rows() {
+    const double setting = core::exp_flag("dflash2_prefill_work_rows", Dflash2Drafter::kTapRows);
+    return setting >= 64 && setting < Dflash2Drafter::kTapRows ? (int) setting : Dflash2Drafter::kTapRows;
 }
 
 // An integer setting in int's range (a value outside it is refused, not truncated).
@@ -120,7 +128,7 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     // the draft scratch for a block per batch slot
     const int64_t rows = (int64_t) c.block * std::min(std::max(sessions, 1), kBatchSlots);
     const uint64_t taps = lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, std::max(window_rows, 1), rows)) +
-                          lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, kTapRows, 0));
+                          lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, kTapRows, 0, prefill_work_rows()));
     const int64_t N = g.n_embd, AQ = (int64_t) c.n_head * c.head_dim, groups = N / c.conv_group;
     const uint64_t per_row = (uint64_t) (4 * N + 4 * groups + 3 * AQ + 3 * (int64_t) c.ff + c.rank + kernels::kLogprobStride) * 4 + 2 * N;
     // the solo draft's mask-token rows and candidate_path's pair scores
@@ -177,8 +185,9 @@ bool Dflash2Drafter::shortlist_selector(const uint16_t* pred, const uint16_t* su
     pred_ = dp;
     succ_ = ds;
     col_of_ = dc;
-    basalt::log::info("basalt dflash2", "selector rows of %zu listed tokens on the device, the whole codebooks in %.1f MiB of "
-                      "pinned host memory", n, (double) ((size_t) sel_rows_ * rank * 4) / 1048576.0);
+    basalt::log::info("basalt dflash2", "selector rows of %zu listed tokens on the device, the whole codebooks in %.1f MiB of %s",
+                      n, (double) ((size_t) sel_rows_ * rank * 4) / 1048576.0,
+                      selector_file_ ? "file-backed memory" : "pinned host memory");
     return true;
 }
 
@@ -195,7 +204,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     std::optional<platform::MappedFile> mapping;
     if (core::exp_flag("dflash2_mmap_codebooks", 0) != 0) {
         std::string why = "requires one integrated GPU with host page tables";
-        if (!mapped_shared && qwen_file_mapping_supported())
+        if (!mapped_shared && current_device_pageable_mapping())
             mapping = platform::MappedFile::open_ro(section.path, &why, {section.offset, section.bytes});
         if (!mapping)
             basalt::log::warn("basalt dflash2", "file-backed selector unavailable: %s", why.c_str());
@@ -390,20 +399,21 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     const int RB = B * std::min(std::max(sessions, 1), kBatchSlots);
     rows_max_ = RB;
     // lane 0: a window's rows and the drafts' (it holds the draft's activations and K/V rows); lane 1: a prompt chunk's
-    const LaneSize zs[2] = {lane_size(c_, N, std::max(window_rows, 1), RB), lane_size(c_, N, kTapRows, 0)};
+    const LaneSize zs[2] = {lane_size(c_, N, std::max(window_rows, 1), RB), lane_size(c_, N, kTapRows, 0, prefill_work_rows())};
     for (int k = 0; k < 2; ++k) {
         Lane& ln = lane_[k];
         const LaneSize& z = zs[k];
         ln.rows = (int) z.rows;
+        ln.work_rows = (int) z.work_rows;
         ln.kv_rows = (int) z.kv;
         ln.taps = (float*) dev((size_t) z.rows * NT * N * 4, ok);
         // zeroed: the start's warm commit reads row 0 before any window has written the taps (solo.cpp)
         if (ok && cudaMemset(ln.taps, 0, (size_t) z.rows * NT * N * 4) != cudaSuccess) ok = false;
         ln.act = dev((size_t) z.act * 2, ok);
-        ln.ctx = (float*) dev((size_t) z.rows * N * 4, ok);
+        ln.ctx = (float*) dev((size_t) z.work_rows * N * 4, ok);
         ln.kb = (float*) dev((size_t) z.kv * KV * 4, ok);
         ln.vb = (float*) dev((size_t) z.kv * KV * 4, ok);
-        ln.pos3 = (int32_t*) dev((size_t) z.rows * 3 * 4, ok);
+        ln.pos3 = (int32_t*) dev((size_t) z.work_rows * 3 * 4, ok);
         if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * z.rows * 3 * 4, cudaHostAllocDefault) != cudaSuccess)
             ok = false;
     }
@@ -497,9 +507,9 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     for (int k = 0; k < 2; ++k) {
         Lane& ln = lane_[k];
         need_p = need_t = 0;
-        need(N * NT, {N}, ln.rows);
-        need(N, {KV, KV}, ln.rows);
-        if (c_.layers > 1) need(N, {KV, KV, KV}, ln.rows);
+        need(N * NT, {N}, ln.work_rows);
+        need(N, {KV, KV}, ln.work_rows);
+        if (c_.layers > 1) need(N, {KV, KV, KV}, ln.work_rows);
         if (k == 0) {
             need(N, {4LL * groups}, RB);
             need(N, {AQ, KV, KV}, RB);
@@ -517,8 +527,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     if (!ok) { err = "dflash2: out of device memory for its workspace"; return false; }
     for (int k = 0; k < 2; ++k) {
         const uint64_t bytes = lane_bytes(c_, N, zs[k]) + (lane_[k].ws.partial_floats + lane_[k].ws.tickets_n) * 4;
-        basalt::log::info("basalt dflash2", "lane %d: %d tap rows, %.1f MiB on the device", k, lane_[k].rows,
-                          (double) bytes / 1048576.0);
+        basalt::log::info("basalt dflash2", "lane %d: %d tap rows, %d rows per commit, %.1f MiB on the device",
+                          k, lane_[k].rows, lane_[k].work_rows, (double) bytes / 1048576.0);
     }
     // the block's input rows: the anchor (set per draft), then the mask token
     std::vector<int32_t> tk((size_t) RB, c_.mask_id);

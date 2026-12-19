@@ -237,6 +237,18 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     { std::lock_guard<std::mutex> guard(from_mu_); from_[(size_t) sess] = std::min(from_[(size_t) sess], pos); }
     Lane& ln = lane_[lane];
     if (lane == 1) s = own_;
+    const float* taps = taps_override != nullptr ? taps_override : ln.taps;
+    for (int done = 0; done < n;) {
+        const int rows = std::min(n - done, ln.work_rows);
+        commit_rows(ln, sess, taps + (size_t) (row0 + done) * tap_ld(), rows, pos + done, s);
+        done += rows;
+    }
+    if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
+    if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
+    return true;
+}
+
+void Dflash2Drafter::commit_rows(Lane& ln, int sess, const float* taps, int n, int64_t pos, cudaStream_t s) {
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
     // the staging is a ring: lane 0's stream is synced each round (take), lane 1's commits return once run, and the rows
     // committed between two syncs are far fewer than the ring holds
@@ -245,9 +257,8 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     ln.at += n;
     for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
     cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
-    std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
-    const float* src_taps = taps_override != nullptr ? taps_override : ln.taps;
-    wg::pack(src_taps + (size_t) row0 * K, K, K, n, ln.act, s);
+    kernels::PdlScope pdl(true, true);
+    wg::pack(taps, K, K, n, ln.act, s);
     {
         const Mat* w[1] = {&fc_};
         const int64_t r[1] = {N};
@@ -270,10 +281,6 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
                                      false, cap_);
         }
     }
-    pdl.reset();
-    if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
-    if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
-    return true;
 }
 
 bool Dflash2Drafter::commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err) {
