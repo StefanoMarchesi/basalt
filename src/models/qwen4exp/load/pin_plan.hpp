@@ -118,14 +118,9 @@ inline PinBytes pinned_after_cache(const PinFacts& f) {
     return b;
 }
 
-/// Device-memory charge applied ahead of cache sizing for memory locked afterwards. Integrated GPUs share memory with
-/// the host, so the checkpoint pool is charged directly without using a host-allocation probe that would double-charge
-/// host expert copies against the expert cache.
-inline uint64_t late_pin_charge(const PinFacts& f, const PinBytes& b, uint64_t probe_drop, uint64_t probe_bytes) {
-    if (f.integrated) return b.checkpoints;
-    const uint64_t pinned = b.total();
-    if (pinned == 0 || probe_bytes == 0 || probe_drop == 0) return 0;
-    return (uint64_t) ((double) probe_drop * (double) pinned / (double) probe_bytes);
+/// A unified pool pays for the host checkpoints themselves. A discrete card pays for the mappings.
+inline uint64_t late_pin_charge(const PinFacts& f, const PinBytes& b, uint64_t mapping) {
+    return f.integrated ? b.checkpoints : mapping;
 }
 
 /// Automatic prompt-chunk cap shared by cache sizing and resident-RAM planning.

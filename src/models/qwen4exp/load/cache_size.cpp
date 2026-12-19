@@ -268,7 +268,7 @@ int cache_size(Context& context) {
             pf.ram_known = basalt::platform::host_available_memory(hm);
             pf.pinnable = hm.pinnable;
             pf.ram_reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());
-            if (o.prompt_cache > 0) {
+            if (o.prompt_cache > 0 && !o.checkpoint_pool_vram) {
                 uint64_t bytes = 0;
                 std::vector<uint64_t> parts;
                 checkpoint_parts(g, ss, stages, bytes, parts);
@@ -279,9 +279,11 @@ int cache_size(Context& context) {
                 pf.checkpoints = checkpoint_blocks(bytes, parts, limit, o.prompt_cache, 0).pinned;
                 pf.checkpoint_topup = checkpoint_topup(pf.checkpoints, lb.checkpoint, limit, o.prompt_cache, o.batch);
             }
-            la.pinned = pinned_after_cache(pf).total();
+            const PinBytes pins = pinned_after_cache(pf);
+            la.pinned = pins.total();
             lb = late_bytes(la, rows, (uint64_t) o.window_graph_bytes, false);
             context.pin_map_bytes = lb.pin_map;
+            lb.pin_map = late_pin_charge(pf, pins, lb.pin_map);
         }
         // the log's figures: the draft head on its own, what the rest of the start loads, what the first requests add
         o.first_request_bytes = first_b;

@@ -155,10 +155,9 @@ int main() {
         disc.ram_reserve = 2 * GiB;
         disc.checkpoints = 632 * MiB;
         const PinBytes db = pinned_after_cache(disc);
-        const uint64_t expected_probe = (uint64_t) ((double) (64 * MiB) * (double) (disc.expert_bytes + 632 * MiB) / (double) GiB);
         check(db.experts == disc.expert_bytes && db.checkpoints == 632 * MiB &&
-                  late_pin_charge(disc, db, 64 * MiB, GiB) == expected_probe,
-              "discrete card accounting keeps full loan plan and scaled probe charge");
+                  late_pin_charge(disc, db, 64 * MiB) == 64 * MiB,
+              "discrete card accounting keeps full loan plan and mapping charge");
     }
 
     // unified 64 GiB with 8 GiB carve-out: full VRAM fit skips duplicate expert pin while keeping checkpoints charged
@@ -179,7 +178,7 @@ int main() {
         uma64.ram_reserve = 4 * GiB;
         uma64.checkpoints = 632 * MiB;
         const PinBytes b = pinned_after_cache(uma64);
-        check(b.experts == 0 && b.checkpoints == 632 * MiB && late_pin_charge(uma64, b, GiB, GiB) == 632 * MiB,
+        check(b.experts == 0 && b.checkpoints == 632 * MiB && late_pin_charge(uma64, b, GiB) == 632 * MiB,
               "64 GiB unified with 8 GiB carve-out: full fit omits duplicate experts and charges checkpoints directly");
 
         // explicit resident budget stays honored on an integrated GPU
@@ -195,7 +194,7 @@ int main() {
         const PinBytes pb = pinned_after_cache(partial);
         const uint64_t expected_experts = (2240ull + 1637ull) * (1688 * 1024ull);
         check(pb.experts == expected_experts && pb.checkpoints == 632 * MiB &&
-                  late_pin_charge(partial, pb, GiB, GiB) == 632 * MiB,
+                  late_pin_charge(partial, pb, GiB) == 632 * MiB,
               "integrated partial fit clamps automatic loan to cap and avoids probe double-charge");
 
         partial.lend_auto = false;
@@ -219,7 +218,7 @@ int main() {
         uma128.checkpoints = 512 * MiB;
         uma128.checkpoint_topup = 128 * MiB;
         const PinBytes b = pinned_after_cache(uma128);
-        check(b.experts == 0 && b.checkpoints == 640 * MiB && late_pin_charge(uma128, b, GiB, GiB) == 640 * MiB,
+        check(b.experts == 0 && b.checkpoints == 640 * MiB && late_pin_charge(uma128, b, GiB) == 640 * MiB,
               "128 GiB unified with 96 GiB carve-out: omits duplicate experts and keeps checkpoint top-up");
     }
 
