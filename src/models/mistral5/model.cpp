@@ -12,6 +12,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
