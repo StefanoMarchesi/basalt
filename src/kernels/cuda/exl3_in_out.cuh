@@ -77,22 +77,22 @@ __device__ __forceinline__ void split128(float v, float* smax, const ActRef& a, 
     if (tx == 0) a.inv[row * (size_t) (n / kHad) + blk] = live ? __uint_as_float((uint32_t) (127 + ex - 14) << 23) : 0.f;
 }
 
-// x[m][e] = H (suh_m * x[tok[e]]) for the gate (m = 0) and the up (m = 1) matrix of entry e's expert, split.
-// Grid (2 n_embd / 128, cap), 128 threads.
+// x[m - m0][e] = H (suh_m * x[tok[e]]) for the gate (m = 0) and the up (m = 1) matrix of entry e's expert, split; m0
+// = 1 for a gateless expert, whose up is the only matrix.  Grid ((2 - m0) n_embd / 128, cap), 128 threads.
 __device__ __forceinline__ void exl3_in_stage(unsigned bx, unsigned by, unsigned tx, float* sm, float* smax,
                                               const unsigned long long* __restrict__ grp_ptr,
                                               const int32_t* __restrict__ grp_start,
                                               const int32_t* __restrict__ n_groups,
                                               const int32_t* __restrict__ ent_tok, const float* __restrict__ x, ActRef xa,
                                               size_t vec_off, const uint32_t* __restrict__ grp_vec_off, int n_embd,
-                                              int n_ff, long long cap,
+                                              int n_ff, long long cap, int m0,
                                               const Exl3ExpertDesc* __restrict__ descs = nullptr,
                                               const int32_t* __restrict__ ent_expert_ids = nullptr,
                                               const int32_t* __restrict__ ent_dst = nullptr) {
     pdl_launch_dependents();
     const int e = by, g = group_of(grp_start, *n_groups, e);
     if (g < 0) return;
-    const int nb = n_embd / kHad, m = bx / nb, b = bx % nb, i = b * kHad + tx;
+    const int nb = n_embd / kHad, m = m0 + (int) (bx / nb), b = bx % nb, i = b * kHad + tx;
     size_t vo = grp_vec_off ? (size_t) grp_vec_off[g] : vec_off;
     if (descs) {
         const int ex = ent_expert_ids[ent_dst[e]];
@@ -101,7 +101,7 @@ __device__ __forceinline__ void exl3_in_stage(unsigned bx, unsigned by, unsigned
     }
     const __half* suh = (const __half*) (grp_ptr[g] + vo) + (m ? n_embd + n_ff : 0);
     const float v = fwht128(x[(size_t) ent_tok[e] * n_embd + i] * __half2float(suh[i]), sm, tx);
-    split128(v, smax, xa, (size_t) m * cap + e, n_embd, b, tx);
+    split128(v, smax, xa, (size_t) (m - m0) * cap + e, n_embd, b, tx);
 }
 
 __global__ void __launch_bounds__(kHad) exl3_in_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -110,11 +110,11 @@ __global__ void __launch_bounds__(kHad) exl3_in_kernel(const unsigned long long*
                                                        const int32_t* __restrict__ ent_tok, const float* __restrict__ x,
                                                        ActRef xa, size_t vec_off,
                                                        const uint32_t* __restrict__ grp_vec_off, int n_embd, int n_ff,
-                                                       long long cap) {
+                                                       long long cap, int m0) {
     __shared__ float sm[kHad];
     __shared__ float smax[4];
     exl3_in_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, smax, grp_ptr, grp_start, n_groups, ent_tok, x, xa,
-                  vec_off, grp_vec_off, n_embd, n_ff, cap);
+                  vec_off, grp_vec_off, n_embd, n_ff, cap, m0);
 }
 
 __global__ void __launch_bounds__(kHad) exl3_in_v8_dev_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -129,17 +129,19 @@ __global__ void __launch_bounds__(kHad) exl3_in_v8_dev_kernel(const unsigned lon
     __shared__ float sm[kHad];
     __shared__ float smax[4];
     exl3_in_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, smax, grp_ptr, grp_start, n_groups, ent_tok, x, xa,
-                  0, nullptr, n_embd, n_ff, cap, descs, ent_expert_ids, ent_dst);
+                  0, nullptr, n_embd, n_ff, cap, 0, descs, ent_expert_ids, ent_dst);
 }
 
 // h[e] = H (suh_d * silu(g) * u), split,  g = H (gate inner) * svh_g,  u = H (up inner) * svh_u.
-// Grid (n_ff / 128, cap).  When swiglu_limit > 0: g capped at limit, u clamped to [-limit, limit].
+// Grid (n_ff / 128, cap).  When swiglu_limit > 0: g capped at limit, u clamped to [-limit, limit].  When relu2_cap > 0
+// the expert is gateless: gu holds only the up's inner products and h = relu(cap tanh(u / cap))^2.
 __device__ __forceinline__ void exl3_mid_stage(unsigned bx, unsigned by, unsigned tx, float* sm, float* smax,
                                                const unsigned long long* __restrict__ grp_ptr,
                                                const int32_t* __restrict__ grp_start,
                                                const int32_t* __restrict__ n_groups, const float* __restrict__ gu,
                                                ActRef ha, size_t vec_off, const uint32_t* __restrict__ grp_vec_off,
                                                int n_embd, int n_ff, long long cap, float swiglu_limit,
+                                               float relu2_cap,
                                                const Exl3ExpertDesc* __restrict__ descs = nullptr,
                                                const int32_t* __restrict__ ent_expert_ids = nullptr,
                                                const int32_t* __restrict__ ent_dst = nullptr) {
@@ -155,6 +157,13 @@ __device__ __forceinline__ void exl3_mid_stage(unsigned bx, unsigned by, unsigne
         vo = (size_t) descs[ex].vec_off;
     }
     const __half* vec = (const __half*) (grp_ptr[g] + vo);
+    if (relu2_cap > 0.f) {
+        const float uv = fwht128(gu[(size_t) e * n_ff + i], sm, tx) * __half2float(vec[2 * n_embd + n_ff + i]);
+        const float r = fmaxf(relu2_cap * tanhf(uv / relu2_cap), 0.0f);
+        split128(fwht128(__fmul_rn(r, r) * __half2float(vec[2 * (n_embd + n_ff) + i]), sm, tx), smax, ha, (size_t) e, n_ff,
+                 bx, tx);
+        return;
+    }
     float gv = fwht128(gu[(size_t) e * n_ff + i], sm, tx) * __half2float(vec[n_embd + i]);
     float uv = fwht128(gu[((size_t) cap + e) * n_ff + i], sm, tx) * __half2float(vec[2 * n_embd + n_ff + i]);
     if (swiglu_limit > 0.f) {
@@ -170,11 +179,11 @@ __global__ void __launch_bounds__(kHad) exl3_mid_kernel(const unsigned long long
                                                         const int32_t* __restrict__ n_groups, const float* __restrict__ gu,
                                                         ActRef ha, size_t vec_off,
                                                         const uint32_t* __restrict__ grp_vec_off, int n_embd, int n_ff,
-                                                        long long cap, float swiglu_limit) {
+                                                        long long cap, float swiglu_limit, float relu2_cap) {
     __shared__ float sm[kHad];
     __shared__ float smax[4];
     exl3_mid_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, smax, grp_ptr, grp_start, n_groups, gu, ha,
-                   vec_off, grp_vec_off, n_embd, n_ff, cap, swiglu_limit);
+                   vec_off, grp_vec_off, n_embd, n_ff, cap, swiglu_limit, relu2_cap);
 }
 
 __global__ void __launch_bounds__(kHad) exl3_mid_v8_dev_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -188,7 +197,7 @@ __global__ void __launch_bounds__(kHad) exl3_mid_v8_dev_kernel(const unsigned lo
     __shared__ float sm[kHad];
     __shared__ float smax[4];
     exl3_mid_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, smax, grp_ptr, grp_start, n_groups, gu, ha,
-                   0, nullptr, n_embd, n_ff, cap, swiglu_limit, descs, ent_expert_ids, ent_dst);
+                   0, nullptr, n_embd, n_ff, cap, swiglu_limit, 0.f, descs, ent_expert_ids, ent_dst);
 }
 
 // out[dst[e]] = H (down inner) * svh_d.  Grid (n_embd / 128, cap).

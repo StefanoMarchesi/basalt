@@ -71,8 +71,8 @@ struct NativeExpertLayout {
     /// c = relu2_cap (not with the other activations).
     float relu2_cap = 0.0f;
 };
-/// `L` (from native_expert_layout) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h =
-/// relu(cap tanh(u / cap))^2.
+/// `L` (from native_expert_layout) as a gateless expert: n_ff up rows at the blob's start, then the down rows (EXL3: then
+/// suh_u svh_u suh_d svh_d); h = relu(cap tanh(u / cap))^2.  The STQ-Trellis types have no gateless form.
 void native_expert_gateless(NativeExpertLayout& L, float cap);
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
 /// the peer card, the remote tier) applies it without a signature change.

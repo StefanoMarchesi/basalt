@@ -88,6 +88,12 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
                            (long long) cap_groups);
         std::exit(1);
     }
+    const bool gateless = L.relu2_cap > 0.f;
+    if (gateless && (cpu::stq_pair_supported(L.gu_type) || swiglu_limit > 0.f)) {
+        basalt::log::error("basalt", "exl3_expert_grouped: type %d has no gateless form%s", L.gu_type,
+                           swiglu_limit > 0.f ? " with a SwiGLU limit" : "");
+        std::exit(1);
+    }
     cudaStream_t s = (cudaStream_t) stream;
     const int ne = (int) L.n_embd, nf = (int) L.n_ff;
     const size_t c = (size_t) cap_entries, f = sizeof(float);
@@ -107,18 +113,25 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
     p += al256(2 * c * (size_t) nf * f);
     const ActRef ha = split(c, nf);
     float* dn = (float*) p;
+    // The stages find the vectors at fixed offsets from where a gated blob's six start.  The six end the blob, and a
+    // gateless blob's four are the last four of them, so its vec_off is where the gate's pair would start.
     const size_t vec_off = L.bytes - cpu::exl3_vec_bytes(ne, nf);
     const unsigned gy = (unsigned) ((grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups);
     const unsigned ce = (unsigned) cap_entries;
+    const int n_mat = gateless ? 1 : 2;
 
-    exl3_in_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa, vec_off,
-                                                                       nullptr, ne, nf, (long long) cap_entries);
+    exl3_in_kernel<<<dim3((unsigned) (n_mat * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa,
+                                                                           vec_off, nullptr, ne, nf,
+                                                                           (long long) cap_entries, 2 - n_mat);
     PdlScope pdl(true);   // the four after the first start early (the plan and the weights predate the call)
-    RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, L.up_off, (long long) cap_entries, 2, ne, nf};
-    if (cpu::stq_pair_supported(L.gu_type)) launch_pair_rows(cpu::stq_pair_n(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
-    else launch_rows(cpu::exl3_k2(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
+    RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, gateless ? L.up_off : 0, L.up_off, (long long) cap_entries, n_mat,
+               ne, nf};
+    const dim3 gu_grid((unsigned) (n_mat * nf / 16), gy);
+    if (cpu::stq_pair_supported(L.gu_type)) launch_pair_rows(cpu::stq_pair_n(L.gu_type), gu_grid, s, a);
+    else launch_rows(cpu::exl3_k2(L.gu_type), gu_grid, s, a);
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               (const float*) gu, ha, vec_off, (const uint32_t*) nullptr, ne, nf, (long long) cap_entries, swiglu_limit);
+               (const float*) gu, ha, vec_off, (const uint32_t*) nullptr, ne, nf, (long long) cap_entries, swiglu_limit,
+               L.relu2_cap);
     RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, L.down_off, (size_t) 0, (long long) cap_entries, 1, nf, ne};
     if (cpu::stq_pair_supported(L.d_type)) launch_pair_rows(cpu::stq_pair_n(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
     else launch_rows(cpu::exl3_k2(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
@@ -162,7 +175,7 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
     const unsigned ce = (unsigned) cap_entries;
 
     exl3_in_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa,
-                                                                         0, grp_vec_off, ne, nf, (long long) cap_entries);
+                                                                         0, grp_vec_off, ne, nf, (long long) cap_entries, 0);
     PdlScope pdl(true);
     if (!try_launch_pair_v8(grp_ptr, grp_start, gu_grp_idx, nullptr, gu_buckets, n_gu_buckets, xa, gu,
                             (long long) cap_entries, 2, ne, nf, s)) {
@@ -177,7 +190,7 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
         }
     }
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
+               (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit, 0.f);
     if (!try_launch_pair_v8(grp_ptr, grp_start, d_grp_idx, grp_down_off, d_buckets, n_d_buckets, ha, dn,
                             (long long) cap_entries, 1, nf, ne, s)) {
         for (int bi = 0; bi < n_d_buckets; ++bi) {

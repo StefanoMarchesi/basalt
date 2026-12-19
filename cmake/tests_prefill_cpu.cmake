@@ -189,6 +189,12 @@ if(BUILD_TESTING)
   target_link_libraries(exl3_gpu_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME exl3_gpu_parity COMMAND exl3_gpu_parity)
   set_tests_properties(exl3_gpu_parity PROPERTIES TIMEOUT 300)
+  # the gateless EXL3 experts through native_expert_grouped against the same reference and the CPU kernels
+  add_executable(exl3_gateless_gpu_parity tests/kernels/exl3_gateless_gpu_parity.cpp)
+  target_include_directories(exl3_gateless_gpu_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(exl3_gateless_gpu_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME exl3_gateless_gpu_parity COMMAND exl3_gateless_gpu_parity)
+  set_tests_properties(exl3_gateless_gpu_parity PROPERTIES TIMEOUT 300)
   if(BASALT_MODEL_QWEN4EXP)
   # DEC_MOE's kernels on real GGUF experts, bitwise vs the path they replace (--bench: timings)
   add_executable(dec_moe_parity
