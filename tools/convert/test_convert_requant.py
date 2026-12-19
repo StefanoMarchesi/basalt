@@ -212,7 +212,7 @@ class Q6KRequantTest(unittest.TestCase):
             w.add_bytes("meta", json.dumps({"tensors": tens}).encode())
             w.close()
             out = t / "out.basalt"
-            args = type("A", (), {"out": str(out), "requant_dense_q6k": str(t / "base.basalt"), "checkpoint": None,
+            args = type("A", (), {"out": str(out), "dense_iq4_nl": False, "requant_dense_q6k": str(t / "base.basalt"), "checkpoint": None,
                                   "workers": 2, "force": False})
             convert.requant_dense(args)
             m = ModelFile(str(out))
@@ -246,7 +246,7 @@ class Q6KRequantTest(unittest.TestCase):
             w.add_bytes("meta", json.dumps({"tensors": tens}).encode())
             w.close()
             out = t / "out.basalt"
-            args = type("A", (), {"out": str(out), "requant_dense_q6k": str(t / "base.basalt"), "checkpoint": None,
+            args = type("A", (), {"out": str(out), "dense_iq4_nl": False, "requant_dense_q6k": str(t / "base.basalt"), "checkpoint": None,
                                   "workers": 2, "force": False})
             convert.requant_dense(args)
             m = ModelFile(str(out))

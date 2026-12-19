@@ -121,7 +121,7 @@ struct Gpu {
 
 int layout_checks() {
     int failures = 0;
-    for (const auto [u, d] : {std::pair<int, int>{6, 6}, {6, 8}, {3, 16}}) {
+    for (const auto& [u, d] : {std::pair<int, int>{6, 6}, {6, 8}, {3, 16}}) {
         cpu::NativeFmt f;
         std::string err;
         if (!gateless_fmt(u, d, f, err)) {
