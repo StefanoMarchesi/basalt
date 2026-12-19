@@ -147,6 +147,24 @@ int main() {
                 }
             };
             check_homes_bytes();
+            // The prompt reads RAM and file experts together, without evicting any of the decode working set.
+            CHECK(tier4.has_file_reader());
+            const auto before = tier4.ram_table();
+            const auto gpu = tier4.residency_table();
+            for (int l = 0; l < kLayers; ++l) {
+                const auto& ly = layers[(size_t) l];
+                std::vector<int> ids;
+                for (int e = kExperts - 1; e >= 0; --e)
+                    if (!tier4.locate(l, e).dev) ids.push_back(e);
+                std::vector<uint8_t> staged(ids.size() * a_xl);
+                CHECK(tier4.stage_host(l, ids, staged.data(), a_xl, err));
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    const int e = ids[i];
+                    const uint8_t* want = data.data() + ly.offset + ly.expert_offset[e];
+                    CHECK(std::memcmp(staged.data() + i * a_xl, want, ly.expert_bytes[e]) == 0);
+                }
+            }
+            CHECK(before == tier4.ram_table() && gpu == tier4.residency_table());
             Lcg r4{13579};
             for (int t = 0; t < 100; ++t) {
                 tier4.begin_token(1);

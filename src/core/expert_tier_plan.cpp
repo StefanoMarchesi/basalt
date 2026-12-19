@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -694,6 +695,24 @@ bool ExpertTier::grow_finish() { return finish_bulk(); }
 void ExpertTier::grow() {
     grow_start();
     grow_finish();
+}
+
+bool ExpertTier::stage_host(int layer, const std::vector<int>& ids, uint8_t* dst, uint64_t stride, std::string& err) {
+    if (!await_reads(err)) return false;
+    blobs_.clear();
+    for (int e : ids) {
+        const uint64_t bytes = blob_bytes_at(layer, e);
+        if (bytes > stride || !reads_.is_open()) {
+            err = "invalid expert staging request";
+            return false;
+        }
+        if (pinned(layer, e)) std::memcpy(dst, ram_ptr(layer, e), bytes);
+        else blobs_.push_back({blob_off_at(layer, e), bytes, dst});
+        dst += stride;
+    }
+    if (blobs_.empty()) return true;
+    reads_.start(blobs_);
+    return await_reads(err);
 }
 
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {

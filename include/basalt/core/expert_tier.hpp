@@ -343,6 +343,9 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
+    /// Stage a layer's nonresident experts without disturbing the decode LRU. The caller owns the host slots.
+    bool stage_host(int layer, const std::vector<int>& ids, uint8_t* dst, uint64_t stride, std::string& err);
+    bool has_file_reader() const { return reads_.is_open(); }
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;

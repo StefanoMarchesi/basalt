@@ -41,11 +41,27 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     // follows it on the same stream. A decode window can run the two streams concurrently.
     const bool chunk = R > kRows && !batch;
     const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
-    w.proj = (float*) a(chunk ? std::max(proj, ExpertBufs::hidden_bytes(g, R)) : proj);
+
     // A block uses either DeltaProduct or sparse attention.
     const int64_t att = (int64_t) R * g.n_head * g.head_dim, idx = (int64_t) R * g.idx_heads * g.idx_dim;
     const int64_t mlp = chunk && g.dense_requant ? (int64_t) R * g.mlp_width : 0;
-    w.conv = f(std::max({(int64_t) R * g.gdp.conv_cols(), chunk ? att : 0, mlp}));
+    const int64_t conv = std::max({(int64_t) R * g.gdp.conv_cols(), chunk ? att : 0, mlp});
+    w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
+    // The EXL3 scratch can span all three buffers. The mixer uses them together only after the experts finish.
+    const bool shared = chunk && g.exl3_experts;
+    if (shared) {
+        const size_t first = (std::max(proj, (size_t) mlp * 4) + 255) / 256 * 256;
+        const size_t second = ((size_t) conv * 4 + 255) / 256 * 256;
+        const size_t bytes = first + second + w.score_cap * 4;
+        w.proj = (float*) a(std::max(bytes, ExpertBufs::hidden_bytes(g, R)));
+        if (w.proj) {
+            w.conv = w.proj + first / 4;
+            w.scores = w.conv + second / 4;
+        }
+    } else {
+        w.proj = (float*) a(chunk ? std::max(proj, ExpertBufs::hidden_bytes(g, R)) : proj);
+        w.conv = f(conv);
+    }
     w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()));   // a prompt slice's rows also hold their inner products
     const int64_t out = std::max((int64_t) R * g.gdp.out_cols(), chunk ? idx : 0);
     w.go = f(out), w.gn = f(out);
@@ -75,9 +91,8 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     }
     w.ex_rows = f(P * g.n_latent);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
-    w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
-    w.scores = f(w.score_cap);
+    if (!shared) w.scores = f(w.score_cap);
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
     w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
     w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));
@@ -163,11 +178,10 @@ size_t lp_floats(const Geometry& g) {
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes) {
     bool ok = true;
     uint64_t sum = 0;
-    alignas(16) static uint8_t mark[16];
     lay_work(w, g, R, context, [&](size_t b) -> void* {
         if (!bufs) {
             sum += core::cuda_malloc_bytes(std::max<size_t>(b, 16));
-            return mark;
+            return nullptr;
         }
         return core::device_take(*bufs, b, ok);
     });

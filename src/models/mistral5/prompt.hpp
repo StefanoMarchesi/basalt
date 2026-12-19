@@ -135,6 +135,9 @@ private:
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
+    int staged_layer_ = -1;
+    uint8_t* host_stage_ = nullptr;
+    std::vector<std::vector<int>> host_ids_;
     int stage_n_ = 0;
     struct Staged {
         int k;
