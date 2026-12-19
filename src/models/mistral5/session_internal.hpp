@@ -221,7 +221,7 @@ private:
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
     bool check(std::string& err);
-    void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
+    void dense(Work& w, const Proj& m, const float* x, int rows, float* y, bool quantize = true);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
@@ -233,7 +233,7 @@ private:
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
-    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
+    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Proj* warm = nullptr);
     void moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_send(Work& w, const MoeWeights& mw, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows);

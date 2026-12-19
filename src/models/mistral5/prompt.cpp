@@ -485,7 +485,7 @@ void PromptPath::plan_rows(int rows, cudaStream_t st) {
     plan_rows_ = rows;
 }
 
-mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
+mx::Product PromptPath::one(const Proj& m, const void* act, int rows) const {
     mx::Product p;
     p.base = m.w;
     p.w_rows = m.rows;
@@ -499,7 +499,7 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     return p;
 }
 
-void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+void PromptPath::mx8(const Proj& m, const float* x, int rows, float* y, cudaStream_t st) {
     plan_rows(rows, st);
     mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
     mx::Product p = one(m, xq_, rows);
@@ -508,7 +508,7 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
     mx::run(p, st);
 }
 
-void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
+void PromptPath::mlp(const Proj& up, const Proj& down, const float* x, int rows, float* y, cudaStream_t st) {
     plan_rows(rows, st);
     mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
     mx::Product u = one(up, xq_, rows);

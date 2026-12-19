@@ -99,13 +99,13 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     return ok && check(err) && !ex->failed(err);
 }
 
-void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize) {
+void Session::dense(Work& w, const Proj& m, const float* x, int rows, float* y, bool quantize) {
     if (prompt_rows(rows)) {   // a prompt chunk: the tensor cores
         prompt_->mx8(m, x, rows, y, stream_);
         return;
     }
     if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
-    bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+    bk::native_mmvq(m.type, m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
 void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
@@ -124,7 +124,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
-    mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
+    dense(w, b.gdp.in, w.xa, rows, w.proj, !xq);
     const bool batch = !segs_.empty();
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
@@ -153,7 +153,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         gdp_scan_prompt(w.conv, ab, lab, st, st, rows, s, w.go, stream_);
     }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, prompt_rows(rows) ? nullptr : w.xq, stream_);
-    mx8(w, b.gdp.out, w.gn, rows, w.upd, prompt_rows(rows));
+    dense(w, b.gdp.out, w.gn, rows, w.upd, prompt_rows(rows));
 }
 
 const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
@@ -168,11 +168,11 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
-    mx8(w, s.qkv, x, rows, w.proj, !xq);
+    dense(w, s.qkv, x, rows, w.proj, !xq);
     bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
-        mx8(w, s.idx_q, w.xln, rows, w.iq);
+        dense(w, s.idx_q, w.xln, rows, w.iq);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
@@ -229,7 +229,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
                          m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
     }
-    mx8(w, s.out, w.att, rows, out, !use_q8);
+    dense(w, s.out, w.att, rows, out, !use_q8);
 }
 
 // The routed experts of the rows' inputs `x` (normed) into `out`: the router, the latent projection, the experts on the
@@ -256,11 +256,11 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 }
 
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
-void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
+void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Proj* warm) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     if (!prompt_rows(rows) && ring && m_.experts()->off_card())
         m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_, warm ? warm->w : nullptr,
-                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
+                            warm ? (size_t) warm->bytes : 0);
     else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
@@ -315,9 +315,9 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
         prompt_->mlp(mw.sh_up, mw.sh_down, x, rows, out, stream_);
         return;
     }
-    mx8(w, mw.sh_up, x, rows, w.ffh, !xq);
+    dense(w, mw.sh_up, x, rows, w.ffh, !xq);
     glu(w, w.ffh, (int64_t) rows * mw.sh_up.rows);
-    mx8(w, mw.sh_down, w.ffh, rows, out, false);
+    dense(w, mw.sh_down, w.ffh, rows, out, false);
 }
 
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
@@ -348,9 +348,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             if (prompt_rows(rows)) {
                 prompt_->mlp(b.up, b.down, w.xf, rows, w.upd, stream_);
             } else {
-                mx8(w, b.up, w.xf, rows, w.ffh, !xq);
+                dense(w, b.up, w.xf, rows, w.ffh, !xq);
                 glu(w, w.ffh, (int64_t) rows * b.up.rows);
-                mx8(w, b.down, w.ffh, rows, w.upd, false);
+                dense(w, b.down, w.ffh, rows, w.upd, false);
             }
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
@@ -387,7 +387,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
         if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
         const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
-        const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
+        const Proj* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
         moe_finish(w, b.moe, rows, true, w.routed, warm);
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
@@ -399,11 +399,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         for (const Seg& sg : segs_)
             cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
-        if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
+        if (head > 0) dense(w, m_.head(), w.hn, rows, m_.batch().logits);
         return;
     }
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
+    if (head > 0) dense(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
 }
 

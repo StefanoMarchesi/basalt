@@ -1,6 +1,7 @@
 // src/models/mistral5/model.hpp - a loaded Mistral 5 pack: the dense weights on the main card (MXFP8 products as released
-// or rounded once from BF16, the router, the latent projections and the small products BF16), the token embedding in
-// mapped host memory, the routed experts (MXFP4 as released) where core::ExpertTier places them.
+// or rounded once from BF16, or a requantized pack's Q6_K or IQ4_NL blocks; the router, the latent projections and the
+// small products BF16), the token embedding in mapped host memory, the routed experts (MXFP4 as released, or EXL3) where
+// core::ExpertTier places them.
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
@@ -28,10 +29,13 @@ constexpr int kMaxDrafts = 3;
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
-struct Mx8 {
+/// A projection [rows][K] on the card, its rows in the pack's blocks: MXFP8 (type 46), or Q6_K (14) or IQ4_NL (20) in a
+/// requantized pack. A decode window's product reads any of them against q8_1 activations (kernels::native_mmvq).
+struct Proj {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    int type = 46;
+    uint64_t bytes = 0;
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -44,12 +48,12 @@ struct Ports {
 };
 
 struct SdsaWeights {
-    Mx8 qkv, out, idx_q;
+    Proj qkv, out, idx_q;
     Bf16 idx_kw;   ///< the indexer's key projection (kIdxDim rows), its head weights, zero rows to a multiple of 16
     const float *q_norm = nullptr, *q_norm_b = nullptr, *k_norm = nullptr, *k_norm_b = nullptr;
 };
 struct GdpWeights {
-    Mx8 in, out;
+    Proj in, out;
     Bf16 ab;       ///< the decay inputs (heads) and the steps' betas (heads x n)
     const float *conv = nullptr, *a_log = nullptr, *dt_bias = nullptr, *norm = nullptr;
 };
@@ -57,7 +61,7 @@ struct MoeWeights {
     int layer = -1;   ///< the experts' layer (the tier's index)
     const float *read = nullptr, *norm = nullptr, *bias = nullptr, *lat_norm = nullptr;
     Bf16 router, lat_down, lat_up;
-    Mx8 sh_up, sh_down;
+    Proj sh_up, sh_down;
 };
 struct BlockWeights {
     Block b;
@@ -66,14 +70,14 @@ struct BlockWeights {
     Ports attn, ffn;
     GdpWeights gdp;
     SdsaWeights sdsa;
-    Mx8 up, down;     ///< a dense MLP block's
+    Proj up, down;     ///< a dense MLP block's
     MoeWeights moe;   ///< layer -1: none
 };
 /// The MTP block: its input projection of [rms(embedding) | rms(hidden)], a sparse attention with BF16 caches, the
 /// routed and shared experts, and its final norm before the model's head.
 struct MtpWeights {
     const float *enorm = nullptr, *hnorm = nullptr, *norm = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr;
-    Mx8 eh;
+    Proj eh;
     SdsaWeights sdsa;
     MoeWeights moe;
 };
@@ -101,10 +105,10 @@ public:
     const MtpWeights* mtp() const { return mtp_ ? &mtp_w_ : nullptr; }
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
-    const Mx8& head() const { return head_; }
+    const Proj& head() const { return head_; }
     /// The MTP block's head: the rows of the draft vocabulary's tokens (draft_map: a row's token), else the whole head
     /// (draft_map null).
-    const Mx8& draft_head() const { return dmap_ ? dhead_ : head_; }
+    const Proj& draft_head() const { return dmap_ ? dhead_ : head_; }
     const int32_t* draft_map() const { return dmap_; }
     const uint8_t* head_screen() const { return head_screen_; }
     /// The draft head's context rows (a subset head): a request's prompt (`prompt`, may be null) and the target's pick
@@ -149,7 +153,10 @@ public:
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
-    bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
+    /// A projection's blocks to the card. `requant`: the tensor may be a requantized pack's Q6_K or IQ4_NL (the head stays
+    /// MXFP8: the draft head's rows and their 2-bit copy are made from its blocks).
+    bool proj(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Proj& m, std::string& err,
+              bool requant = true);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
     bool ports(const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
@@ -169,8 +176,8 @@ private:
     std::vector<void*> dev_;
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
-    Mx8 head_;
-    Mx8 dhead_;
+    Proj head_;
+    Proj dhead_;
     int32_t* dmap_ = nullptr;
     uint8_t* head_screen_ = nullptr;   // the draft head's 2-bit copy (mx_screen)
     spec::DraftCtx dctx_;              // the subset head's spare rows: after its dbase_ own

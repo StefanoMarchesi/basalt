@@ -31,7 +31,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
         else stage(w, next + r0, n, pos0 + r0);
         embed_rows(m_.embedding(), w.io, n, E, w.xr, stream_);
         mtp_concat(w.xr, h + (size_t) r0 * E, mt.enorm, mt.hnorm, g_.rms_eps, n, E, w.proj, stream_);   // proj: 2 E a row and more
-        mx8(w, mt.eh, w.proj, n, w.xf);
+        dense(w, mt.eh, w.proj, n, w.xf);
         bk::rms_norm_rows(w.xf, mt.attn_norm, n, E, g_.rms_eps, w.xa, stream_);
         sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, n, w.io + w.R, true);
     }
@@ -55,7 +55,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         int32_t* pick = b.dr.io + (size_t) (kMaxDrafts + 1 + j) * S;
         embed_rows(m_.embedding(), tok, rows, E, w.xa, stream_);
         mtp_concat(w.xa, j == 0 ? b.dr.hin : w.hn, mt.enorm, mt.hnorm, eps, rows, E, b.dr.cat, stream_);
-        mx8(w, mt.eh, b.dr.cat, rows, b.dr.x);
+        dense(w, mt.eh, b.dr.cat, rows, b.dr.x);
         bk::rms_norm_rows(b.dr.x, mt.moe.norm, rows, E, eps, w.xr, stream_);
         bk::rms_norm_rows(b.dr.x, mt.attn_norm, rows, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, false, kMtpState);
@@ -66,8 +66,8 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
         add(w.upd, b.dr.res, w.upd, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, stream_);
-        const Mx8& head = m_.draft_head();
-        mx8(w, head, w.hn, rows, b.logits);
+        const Proj& head = m_.draft_head();
+        dense(w, head, w.hn, rows, b.logits);
         float* lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;   // a subset's probabilities side by side
         if (m_.draft_map() && bk::sample_greedy_top_prob(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, stream_))
             continue;
@@ -160,7 +160,7 @@ void Session::draft_chain(int n, int64_t keys) {
         const int32_t* tok = ds_.io + kMaxDrafts + j;
         embed_rows(m_.embedding(), tok, 1, E, w.xa, stream_);
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
-        mx8(w, mt.eh, ds_.cat, 1, ds_.x);
+        dense(w, mt.eh, ds_.cat, 1, ds_.x);
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
         // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
         // the shared expert (as a window's blocks)
@@ -182,7 +182,7 @@ void Session::draft_chain(int n, int64_t keys) {
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
         // the draft head through its 2-bit copy: the pick (its token through the draft map), its probability with the
         // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
-        const Mx8& head = m_.draft_head();
+        const Proj& head = m_.draft_head();
         float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;
         bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
         bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, ds_.io + kMaxDrafts + 1 + j,

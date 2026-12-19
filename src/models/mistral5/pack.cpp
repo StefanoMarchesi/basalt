@@ -173,6 +173,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         r.offset = sec->offset + t.get("offset")->u64();
+        g.dense_requant = g.dense_requant || proj_requant_type(r.type);
         p.tensors.emplace(name, std::move(r));
     }
 

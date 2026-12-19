@@ -41,6 +41,7 @@ struct Geometry {
     int n_expert = 0, n_used = 0, n_ff_exp = 0, n_latent = 0, n_moe = 0;
     float routed_scale = 1.f, clamp = 16.f;
     bool exl3_experts = false;   ///< some expert layer is EXL3 (the others MXFP4)
+    bool dense_requant = false;  ///< some projection is Q6_K or IQ4_NL (a requantized pack), not MXFP8
     // MTP
     int mtp_layers = 0, mtp_depth = 0;
     // vision
@@ -88,6 +89,9 @@ struct Pack {
         return it == tensors.end() ? nullptr : &it->second;
     }
 };
+
+/// Whether a tensor type is one a requantized pack stores a projection in: Q6_K (14) or IQ4_NL (20).
+inline bool proj_requant_type(int type) { return type == 14 || type == 20; }
 
 /// The blocks of a layer pattern (M, *, - and E letters); false with `err` on a letter or order this engine does not run.
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err);

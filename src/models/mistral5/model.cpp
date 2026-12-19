@@ -16,6 +16,7 @@
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
@@ -184,11 +185,15 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
     return static_cast<float*>(p);
 }
 
-bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
-                        std::string& err) {
+bool Mistral5Model::proj(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Proj& m,
+                         std::string& err, bool requant) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
-        err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    const bool mx = t && t->type == kTypeMxfp8 && K % 128 == 0;
+    const bool rq = t && requant && proj_requant_type(t->type) && K % 256 == 0;
+    if (!(mx || rq) || rows % 16 || t->bytes != basalt::kernels::native_mmvq_weight_bytes(t->type, (int) K, (int) rows)) {
+        err = name + (t ? std::string(" is not ") + (requant ? "MXFP8, Q6_K or IQ4_NL" : "MXFP8") + " [" + std::to_string(rows) +
+                              "][" + std::to_string(K) + "]"
+                        : " is missing");
         return false;
     }
     void* p = device_buf(t->bytes);
@@ -203,7 +208,7 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     it.dev = p;
     it.device = device_;
     reads.add(it);
-    m = {static_cast<const uint8_t*>(p), rows, K};
+    m = {static_cast<const uint8_t*>(p), rows, K, t->type, t->bytes};
     weight_bytes_ += t->bytes;
     return true;
 }
@@ -242,8 +247,8 @@ bool Mistral5Model::sdsa(const std::string& b, core::LoadPlan& reads, int file, 
     const Geometry& g = pack_.geo;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.head_dim;
     const int64_t kw_rows = ((int64_t) g.idx_dim + g.idx_heads + 15) / 16 * 16;
-    return mx8(b + "attn_qkv", qd + 2 * g.head_dim, E, reads, file, w.qkv, err) && mx8(b + "attn_out", E, qd, reads, file, w.out, err) &&
-           mx8(b + "idx_q", (int64_t) g.idx_heads * g.idx_dim, E, reads, file, w.idx_q, err) &&
+    return proj(b + "attn_qkv", qd + 2 * g.head_dim, E, reads, file, w.qkv, err) && proj(b + "attn_out", E, qd, reads, file, w.out, err) &&
+           proj(b + "idx_q", (int64_t) g.idx_heads * g.idx_dim, E, reads, file, w.idx_q, err) &&
            bf16(b + "idx_kw", kw_rows, E, reads, file, w.idx_kw, err) &&
            (w.q_norm = small(b + "idx_q_norm", (uint64_t) E, reads, file, err)) &&
            (w.q_norm_b = small(b + "idx_q_norm_b", (uint64_t) E, reads, file, err)) &&
@@ -262,7 +267,7 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
            (w.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) &&
            bf16(b + "moe_router", g.n_expert, E, reads, file, w.router, err) &&
            bf16(b + "moe_lat_down", LT, E, reads, file, w.lat_down, err) && bf16(b + "moe_lat_up", E, LT, reads, file, w.lat_up, err) &&
-           mx8(b + "shexp_up", sf, E, reads, file, w.sh_up, err) && mx8(b + "shexp_down", E, sf, reads, file, w.sh_down, err);
+           proj(b + "shexp_up", sf, E, reads, file, w.sh_up, err) && proj(b + "shexp_down", E, sf, reads, file, w.sh_down, err);
 }
 
 model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
@@ -292,6 +297,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (exl3)
         basalt::log::info("basalt mistral5", "EXL3 experts: prompts read in decode windows (the prompt path runs MXFP4 "
                                              "experts only)");
+    if (g.dense_requant)
+        basalt::log::info("basalt mistral5", "Q6_K or IQ4_NL projections: prompts read in decode windows (the prompt path "
+                                             "runs MXFP8 projections only)");
     desc_.arch = "mistral5";
     desc_.n_layers = (int64_t) g.blocks.size();
     desc_.n_embd = g.n_embd;
@@ -326,7 +334,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
     }
-    if (!mx8("output", V, E, reads, file, head_, err) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
+    if (!proj("output", V, E, reads, file, head_, err, false) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
         !(readout_ = small("readout", kStreams, reads, file, err)))
         return fail(err);
 
@@ -340,7 +348,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         auto S = [&](const std::string& n, uint64_t f) { return small(b + n, f, reads, file, err); };
         if (w.b.kind == Kind::Mlp) {
             if (!(w.ffn_norm = S("ffn_norm", (uint64_t) E)) || !ports(b, "ffn", reads, file, w.ffn, err) ||
-                !mx8(b + "ffn_up", g.n_ff, E, reads, file, w.up, err) || !mx8(b + "ffn_down", E, g.n_ff, reads, file, w.down, err))
+                !proj(b + "ffn_up", g.n_ff, E, reads, file, w.up, err) || !proj(b + "ffn_down", E, g.n_ff, reads, file, w.down, err))
                 return fail(err);
             continue;
         }
@@ -349,7 +357,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             w.state = n_gdp++;
             GdpWeights& d = w.gdp;
             const int64_t in_rows = gs.conv_cols() + gs.out_cols();
-            if (!mx8(b + "gdp_in", in_rows, E, reads, file, d.in, err) || !mx8(b + "gdp_out", E, gs.out_cols(), reads, file, d.out, err) ||
+            if (!proj(b + "gdp_in", in_rows, E, reads, file, d.in, err) || !proj(b + "gdp_out", E, gs.out_cols(), reads, file, d.out, err) ||
                 !bf16(b + "gdp_ab", (int64_t) gs.heads * (1 + gs.n), E, reads, file, d.ab, err) ||
                 !(d.conv = S("gdp_conv", (uint64_t) gs.conv_cols() * gs.conv)) || !(d.a_log = S("gdp_a_log", (uint64_t) gs.heads)) ||
                 !(d.dt_bias = S("gdp_dt_bias", (uint64_t) gs.heads)) || !(d.norm = S("gdp_norm", (uint64_t) gs.out_cols())))
@@ -371,7 +379,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         auto S = [&](const std::string& n, uint64_t f) { return small(b + n, f, reads, file, err); };
         if (!(m.enorm = S("enorm", (uint64_t) E)) || !(m.hnorm = S("hnorm", (uint64_t) E)) || !(m.norm = S("norm", (uint64_t) E)) ||
             !(m.attn_norm = S("attn_norm", (uint64_t) E)) || !(m.ffn_norm = S("ffn_norm", (uint64_t) E)) ||
-            !mx8(b + "eh_proj", E, 2 * E, reads, file, m.eh, err) || !sdsa(b, reads, file, m.sdsa, err) ||
+            !proj(b + "eh_proj", E, 2 * E, reads, file, m.eh, err) || !sdsa(b, reads, file, m.sdsa, err) ||
             !moe(b, g.n_moe, reads, file, m.moe, err))
             return fail(err);
         mtp_ = true;
