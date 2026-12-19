@@ -185,16 +185,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 // ---- [vision] a picture's block of rows (vision.hpp): its [IMG] rows the encoder's, its breaks and end the tokens' own.
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                     model::ImageGrid& grid) {
-    ImageEncoder& enc = m_.encoder();
-    if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
+    if (!m_.flags().vision) return {model::Status::NotImplemented, "mistral5: started without --vision"};
     if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+    std::string err;
+    if (!m_.stage_vision(err)) return {model::Status::Error, "mistral5: vision: " + err};
+    ImageEncoder& enc = m_.encoder();
     const int E = g_.n_embd;
     std::vector<float> brk((size_t) E), end((size_t) E);
     if (!m_.embedding_row(g_.img_break, brk.data()) || !m_.embedding_row(g_.img_end, end.data()))
         return {model::Status::Error, "mistral5: reading the image tokens' embeddings failed"};
     // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends for the encode
     // and maps again after it (idea from #3055 by fortun8te)
-    std::string err;
     core::ExpertTier* tier = m_.tier();
     const uint64_t room = enc.region_bytes();
     size_t free_b = 0, total_b = 0;
@@ -210,6 +211,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
                                               " MiB)"};
     }
     const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
+    m_.vision_used();
     if (lend) {
         std::string rerr;
         if (!tier->reclaim(rerr, true)) return {model::Status::Error, "mistral5: " + rerr};

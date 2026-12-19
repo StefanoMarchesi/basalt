@@ -96,6 +96,7 @@ public:
     int64_t kv_ceiling_sent_ = -1;
     void kv_ceiling_note() override;
     bool slot_logit_bias() override { return sessions_[0]->slot_logit_bias(); }
+    bool vision_idle_step() override { return sessions_[0]->vision_idle_step(); }
     LookupCounts lookup_counts() override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         return sessions_[0]->expert_map(total, homes, routed);

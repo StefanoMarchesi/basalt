@@ -170,6 +170,7 @@ public:
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
     int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
+    bool vision_idle_step() override { return m_.vision_idle_step(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;

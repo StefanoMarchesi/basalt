@@ -44,8 +44,9 @@ public:
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
     /// Stages the pack's v.* tensors (read from `fd`).
-    bool stage(const Pack& pack, int fd, std::string& err);
+    bool stage(const Pack& pack, int fd, uint64_t host_floor, std::string& err);
     bool staged() const { return impl_ != nullptr; }
+    void release();
     uint64_t weights_bytes() const;
     /// The device bytes an encode of the largest picture takes.
     uint64_t region_bytes() const;

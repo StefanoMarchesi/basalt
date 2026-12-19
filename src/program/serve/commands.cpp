@@ -218,8 +218,10 @@ Flow Runtime::dispatch() {
         if (!got && !asleep) expire_idle_conversations();   // after the read: a turn already waiting keeps its KV
         if (!got && !asleep) prefault_during_idle();
         std::string pe;
-        while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
-            const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 1000);
+        bool vis_wait = !asleep && vision_idle_step();
+        while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0 || vis_wait)) {
+            const int wait_ms = park_wait_ms > 0 ? park_wait_ms : 1000;
+            const int r = next_idle_line(vis_wait ? std::min(wait_ms, 1000) : wait_ms);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
             while (!got && !(got = try_next_line(line)) && disk.enabled()) {
@@ -240,8 +242,9 @@ Flow Runtime::dispatch() {
             // here - where a conversation that went quiet at the end of a turn, with no further command to wake the
             // check, kept its KV until something else arrived.  A candidate that is ripe and still not taken (both
             // tiers refused it) gives no reason to stay awake: due is 0, and the wait ends.
+            if (vis_wait) vis_wait = vision_idle_step();
             if (!parking) {
-                if ((park_wait_ms = park_wait_ms_for(next_park_due())) == 0) break;
+                if ((park_wait_ms = park_wait_ms_for(next_park_due())) == 0 && !vis_wait) break;
             }
         }
         // with --conversation-idle-seconds the wait wakes now and then, so an abandoned conversation expires on a quiet engine

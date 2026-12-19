@@ -6,6 +6,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "models/mistral5/pack.hpp"
 
 #include <cublas_v2.h>
@@ -182,11 +183,13 @@ struct ImageEncoder::Impl {
 ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
 
+void ImageEncoder::release() { impl_.reset(); }
+
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
 
 uint64_t ImageEncoder::region_bytes() const { return impl_ ? impl_->carve(nullptr, impl_->max_patches()).bytes : 0; }
 
-bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
+bool ImageEncoder::stage(const Pack& pack, int fd, uint64_t host_floor, std::string& err) {
     const Geometry& g = pack.geo;
     auto m = std::make_unique<Impl>();
     m->W = g.v_width;
@@ -240,6 +243,13 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
     ls.ffn_norm = slice((uint64_t) W * 4);
     ls.bytes = o;
     m->host_bytes = m->g_bytes + (uint64_t) m->layers * ls.bytes;
+    if (host_floor > 0) {
+        const uint64_t available = platform::available_memory();
+        if (available > 0 && (available < host_floor || available - host_floor < m->host_bytes)) {
+            err = "not enough available RAM for the image encoder (" + std::to_string(m->host_bytes >> 20) + " MiB)";
+            return false;
+        }
+    }
     if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
         return false;
     auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst) {

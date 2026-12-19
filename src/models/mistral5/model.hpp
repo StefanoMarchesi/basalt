@@ -13,6 +13,7 @@
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -134,7 +135,10 @@ public:
     uint64_t stage_slot() const { return stage_slot_; }
     bool experts_off() const;
     uint64_t weight_bytes() const { return weight_bytes_; }
-    ImageEncoder& encoder() const { return vis_; }
+    ImageEncoder& encoder() { return vis_; }
+    bool stage_vision(std::string& err);
+    void vision_used();
+    bool vision_idle_step();
     /// The slots a start runs (--max-running): each a session; with more than one, their windows batch.
     int slots() const { return slots_; }
     /// The rows of a batch window (every running slot's draft window side by side, at least a session window's kRows, at
@@ -203,7 +207,8 @@ private:
     float* tier_rows_ = nullptr;
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
-    mutable ImageEncoder vis_;
+    ImageEncoder vis_;
+    std::chrono::steady_clock::time_point vision_last_use_;
     int slots_ = 1, batch_rows_ = 0;
     cudaStream_t stream_ = nullptr, side_ = nullptr;
     cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
