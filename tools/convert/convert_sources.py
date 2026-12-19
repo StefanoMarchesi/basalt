@@ -515,7 +515,8 @@ def from_exl3(a) -> None:
 
 
 def requant_dense(a) -> None:
-    """BASE with its Q8_0 dense projections written as Q6_K; every other section and tensor is copied byte for byte."""
+    """BASE with its Q8_0 dense projections written as Q6_K; every other section and tensor is copied byte for byte. A
+    mistral5 BASE has its MXFP8 projections rewritten instead (requant_mistral5.py)."""
     import multiprocessing
     out, src = Path(a.out), Path(a.requant_dense_q6k)
     if out.exists() and not a.force:
@@ -526,6 +527,12 @@ def requant_dense(a) -> None:
         die(f"missing input: {a.checkpoint}")
     base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
+    if meta.get("arch") == "mistral5":
+        import requant_mistral5
+        requant_mistral5.build(a, base, meta)
+        return
+    if a.dense_iq4_nl:
+        die("--dense-iq4-nl goes with a mistral5 pack")
     gguf_off, _ = base.section("gguf")
     tensors = meta["tensors"]
     gguf_tensors = {n: info for n, info in tensors.items() if info.get("section", "gguf") == "gguf"}

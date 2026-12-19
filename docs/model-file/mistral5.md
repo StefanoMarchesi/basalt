@@ -95,3 +95,27 @@ What the engine runs from it today:
 - Decode, the MTP drafter and experts the CPU computes read the EXL3 bytes; their activations are the FP32 rows, not q8_1.
 - Prompts are read in decode windows, because the prompt path runs MXFP4 experts only, so a long prompt reads slower than
   with the MXFP4 pack.
+
+## Requantized projections and embedding
+
+From a Mistral 5 pack (with MXFP4 or EXL3 experts), a smaller one for a machine short of memory:
+
+```sh
+python3 tools/convert/convert.py --requant-dense-q6k PACK.basalt [--dense-iq4-nl] --out OUT.basalt
+```
+
+- Every MXFP8 projection but the output head becomes Q6_K (type 14, 210 bytes per 256 values), rounded from the MXFP8 values:
+  a second rounding of those tensors.
+- With `--dense-iq4-nl`, the DeltaProduct's in projection, the attention's qkv, the indexer's queries, the dense MLPs and the
+  MTP input become IQ4_NL (type 20, 18 bytes per 32 values) instead; the DeltaProduct's out projection, the shared experts
+  and the attention's out projection stay Q6_K.
+- Both are nearest rounding, without calibration data: `meta.dense_requant.method` says so.
+- The token embedding becomes Q6_K, one rounding from BF16.
+- The output head stays MXFP8 (the draft head's rows and their 2-bit copy are made from its blocks); the routers, the latent,
+  decay and beta projections, the indexer's keys, the norms, the vision tower and every other section are copied byte for byte.
+- `meta.dense_requant` names the source pack and each rewritten tensor's relative RMS distance from the values it was rounded
+  from; `--verify` against the release does not apply to such a pack.
+
+The language model's tensors outside the experts take 4.26 GiB as Q6_K and 3.71 GiB with `--dense-iq4-nl`, against
+5.79 GiB. The engine reads every prompt of such a pack in decode windows, because the prompt path runs MXFP8 projections only.
+What the rounding costs: [precision](../precision/mistral5.md#requantized-projections-and-embedding).

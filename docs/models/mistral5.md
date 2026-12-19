@@ -33,6 +33,9 @@ python3 tools/convert/convert.py \
 - Routers, latent projections, decay and beta projections, the indexer's keys and head weights, the token embedding and
   the vision tower: BF16 as stored. Norms, convolutions, residual logits and router biases: F32.
 - The tokenizer (Tekken) and the model's settings come from `tekken.json` and `params.json`.
+- For a machine short of memory, `convert.py --requant-dense-q6k` rewrites a pack's projections as Q6_K or IQ4_NL and its
+  embedding as Q6_K ([model file](../model-file/mistral5.md#requantized-projections-and-embedding)): 1.5 to 2.1 GiB less, uncalibrated and not scored, and
+  prompts read in decode windows.
 
 ## Architecture
 

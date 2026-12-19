@@ -148,6 +148,8 @@ Dense requantization
   Every Q8_0 dense projection whose rows are whole 256-value blocks (GDN qkv/z/out, attention q/k/v/o, the shared
   experts' gate and up) is written as Q6_K; everything else is copied byte for byte. --checkpoint DIR quantizes from the
   BF16 shards (each tensor is checked against the Q8_0 copy in PACK); without it the Q8_0 values are requantized.
+  A mistral5 PACK has its MXFP8 projections (every one but the output head) rewritten from their MXFP8 values, as Q6_K or
+  with --dense-iq4-nl partly as IQ4_NL (requant_mistral5.py); --checkpoint does not apply.
 
 Adding the drafter to a deepseek41 pack that exists
   --dspark FILE --into PACK.basalt --undo-dir DIR
@@ -653,7 +655,9 @@ def main():
                          "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way); "
                          "with --splice PACK, --checkpoint DIR and --out: PACK with its table rounded again from DIR")
     ap.add_argument("--requant-dense-q6k", metavar="PACK.basalt",
-                    help="copy PACK with its Q8_0 dense projections requantized to Q6_K")
+                    help="copy PACK with its Q8_0 dense projections (a mistral5 PACK: its MXFP8 ones but the head) requantized to Q6_K")
+    ap.add_argument("--dense-iq4-nl", action="store_true",
+                    help="with --requant-dense-q6k and a mistral5 PACK: IQ4_NL for the projections outside the residual writers")
     ap.add_argument("--checkpoint", metavar="DIR",
                     help="an NVFP4, FP4-Local, or ERNIE-5.5 safetensors checkpoint: with --sections-from, the language model is read from it; "
                          "with --requant-dense-q6k, the BF16 projections; alone, a whole qwen35, inkling2, or ernie55 pack")
@@ -797,9 +801,11 @@ def main():
         ap.error("--out is required")
     if a.dspark and (a.checkpoint or a.requant_dense_q6k or a.sections_from):
         ap.error("--dspark goes with --gguf")
+    if a.dense_iq4_nl and not a.requant_dense_q6k:
+        ap.error("--dense-iq4-nl goes with --requant-dense-q6k")
     if a.requant_dense_q6k:
         if a.sections_from or a.gguf or a.dense_q8_0 or a.dry_run or a.dflash2:
-            ap.error("--requant-dense-q6k takes only --checkpoint, --out, --workers and --force")
+            ap.error("--requant-dense-q6k takes only --checkpoint, --dense-iq4-nl, --out, --workers and --force")
         requant_dense(a)
         return
     if a.exl3:

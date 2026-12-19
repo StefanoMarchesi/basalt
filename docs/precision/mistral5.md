@@ -68,6 +68,22 @@ scales) is the format the model was trained in.
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
 
+## Requantized projections and embedding
+
+A pack made with `--requant-dense-q6k` ([model file](../model-file/mistral5.md#requantized-projections-and-embedding)) rounds its
+MXFP8 projections a second time, to Q6_K or IQ4_NL, and its BF16 token embedding once, to Q6_K. The decode products read the
+blocks against the same q8_1 activations (`native_mmvq`), and a row's bits do not depend on the rows beside it.
+
+| Tensors | Form | Relative RMS distance from the values rounded |
+| --- | --- | ---: |
+| Projections (DeltaProduct in and out, shared experts, dense MLPs, attention, indexer queries, MTP input) | Q6_K | 0.018 to 0.026 |
+| DeltaProduct in, attention qkv, indexer queries, dense MLPs, MTP input with `--dense-iq4-nl` | IQ4_NL | 0.076 to 0.084 |
+| Token embedding | Q6_K | 0.018 |
+
+For scale, MXFP8's own rounding of a Gaussian matrix leaves its product 0.026 from the float product, and Q6_K's 0.018
+(`mistral5_dense_parity`). The rounding is to the nearest code, with no calibration data, and the distance above is of the weights, not of the outputs.
+These packs are opt-in and are not scored against the reference here: score one before relying on it, the IQ4_NL one above all.
+
 ## Reproduce
 
 ```sh
