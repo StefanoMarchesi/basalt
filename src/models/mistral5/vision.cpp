@@ -133,8 +133,24 @@ struct ImageEncoder::Impl {
     LayerSlices ls;
     // the global tensors' offsets in `globals`
     uint64_t g_patch = 0, g_ln_pre = 0, g_pre_proj = 0, g_merger = 0, g_ad_in = 0, g_ad_out = 0, g_bytes = 0;
-    uint8_t* host = nullptr;   // page-locked: globals then every layer's slices
+    struct Read {
+        uint64_t offset, bytes, destination;
+    };
+    uint8_t* host = nullptr;   // page-locked: globals then the layer buffers
     uint64_t host_bytes = 0;
+    int fd = -1;   // borrowed from the model while it owns the encoder
+    bool stream_layers = false;
+    std::vector<std::vector<Read>> layer_reads;
+
+    bool read_layer(int layer, uint8_t* dst, std::string& err) const {
+        for (const Read& read : layer_reads[(size_t) layer]) {
+            if (!platform::pread_all(fd, dst + read.destination, read.bytes, read.offset)) {
+                err = "reading image encoder layer " + std::to_string(layer) + " failed";
+                return false;
+            }
+        }
+        return true;
+    }
 
     ~Impl() {
         if (host) cudaFreeHost(host);
@@ -189,7 +205,7 @@ uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes 
 
 uint64_t ImageEncoder::region_bytes() const { return impl_ ? impl_->carve(nullptr, impl_->max_patches()).bytes : 0; }
 
-bool ImageEncoder::stage(const Pack& pack, int fd, uint64_t host_floor, std::string& err) {
+bool ImageEncoder::stage(const Pack& pack, int fd, bool stream_layers, uint64_t host_floor, std::string& err) {
     const Geometry& g = pack.geo;
     auto m = std::make_unique<Impl>();
     m->W = g.v_width;
@@ -242,7 +258,10 @@ bool ImageEncoder::stage(const Pack& pack, int fd, uint64_t host_floor, std::str
     ls.attn_norm = slice((uint64_t) W * 4);
     ls.ffn_norm = slice((uint64_t) W * 4);
     ls.bytes = o;
-    m->host_bytes = m->g_bytes + (uint64_t) m->layers * ls.bytes;
+    m->fd = fd;
+    m->stream_layers = stream_layers;
+    const int buffered_layers = stream_layers ? std::min(m->layers, 2) : m->layers;
+    m->host_bytes = m->g_bytes + (uint64_t) buffered_layers * ls.bytes;
     if (host_floor > 0) {
         const uint64_t available = platform::available_memory();
         if (available > 0 && (available < host_floor || available - host_floor < m->host_bytes)) {
@@ -277,15 +296,26 @@ bool ImageEncoder::stage(const Pack& pack, int fd, uint64_t host_floor, std::str
             }
         }
     }
+    m->layer_reads.resize((size_t) m->layers);
     for (int l = 0; l < m->layers; ++l) {
-        uint8_t* base = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
-        const std::string b = "v.blk." + std::to_string(l) + ".";
-        if (!read(b + "attn_qkv", kTypeBF16, (uint64_t) 3 * W * W * 2, base + ls.qkv) ||
-            !read(b + "attn_out", kTypeBF16, (uint64_t) W * W * 2, base + ls.out) ||
-            !read(b + "ffn_gate_up", kTypeBF16, (uint64_t) 2 * F * W * 2, base + ls.gate_up) ||
-            !read(b + "ffn_down", kTypeBF16, (uint64_t) W * F * 2, base + ls.down) ||
-            !read(b + "attn_norm", kTypeF32, (uint64_t) W * 4, base + ls.attn_norm) ||
-            !read(b + "ffn_norm", kTypeF32, (uint64_t) W * 4, base + ls.ffn_norm))
+        const std::string prefix = "v.blk." + std::to_string(l) + ".";
+        auto add = [&](const char* suffix, int type, uint64_t bytes, uint64_t dst) {
+            const TensorRef* t = pack.find(prefix + suffix);
+            if (!t || t->type != type || t->bytes != bytes) {
+                err = prefix + suffix + ": missing or not of the encoder's shape";
+                return false;
+            }
+            m->layer_reads[(size_t) l].push_back({t->offset, bytes, dst});
+            return true;
+        };
+        if (!add("attn_qkv", kTypeBF16, (uint64_t) 3 * W * W * 2, ls.qkv) ||
+            !add("attn_out", kTypeBF16, (uint64_t) W * W * 2, ls.out) ||
+            !add("ffn_gate_up", kTypeBF16, (uint64_t) 2 * F * W * 2, ls.gate_up) ||
+            !add("ffn_down", kTypeBF16, (uint64_t) W * F * 2, ls.down) ||
+            !add("attn_norm", kTypeF32, (uint64_t) W * 4, ls.attn_norm) ||
+            !add("ffn_norm", kTypeF32, (uint64_t) W * 4, ls.ffn_norm))
+            return false;
+        if (!stream_layers && !m->read_layer(l, m->host + m->g_bytes + (uint64_t) l * ls.bytes, err))
             return false;
     }
     impl_ = std::move(m);
@@ -361,13 +391,20 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                                           accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                              "an encoder product", err);
     };
-    const uint8_t* host_layers = m.host + m.g_bytes;
-    auto fetch = [&](int l) {   // layer l into buffer l % 2 on the copy stream, once the layer before it there is done
+    uint8_t* host_layers = m.host + m.g_bytes;
+    auto fetch = [&](int l) {
+        if (!ok) return;
         const int b = l & 1;
-        if (l >= 2) cudaStreamWaitEvent(cs, freed[b], 0);
-        ok = ok && cuda_ok(cudaMemcpyAsync(r.layer[b], host_layers + (uint64_t) l * m.ls.bytes, m.ls.bytes,
-                                           cudaMemcpyHostToDevice, cs), "streaming a layer", err);
-        cudaEventRecord(ready[b], cs);
+        uint8_t* src = host_layers + (uint64_t) (m.stream_layers ? b : l) * m.ls.bytes;
+        if (m.stream_layers) {
+            // The previous upload must finish before the CPU overwrites this host buffer.
+            ok = (l < 2 || cuda_ok(cudaEventSynchronize(ready[b]), "the previous layer upload", err)) &&
+                 m.read_layer(l, src, err);
+        }
+        // The device buffer is still used by the layer two steps behind while we read the next one.
+        if (l >= 2 && ok) ok = cuda_ok(cudaStreamWaitEvent(cs, freed[b], 0), "the previous layer", err);
+        ok = ok && cuda_ok(cudaMemcpyAsync(r.layer[b], src, m.ls.bytes, cudaMemcpyHostToDevice, cs), "streaming a layer", err) &&
+             cuda_ok(cudaEventRecord(ready[b], cs), "the layer upload event", err);
     };
     try {
         if (ok) {

@@ -91,8 +91,9 @@ model::PeerHooks* Mistral5Model::peer() const { return tier_.get(); }
 bool Mistral5Model::stage_vision(std::string& err) {
     if (vis_.staged()) return true;
     const core::OnDevice on_device(device_);
-    const uint64_t host_floor = flags_.vision_idle_s > 0 && tier_ ? tier_->free_floor() : 0;
-    if (!vis_.stage(pack_, fd_, host_floor, err)) return false;
+    const bool on_demand = flags_.vision_idle_s > 0;
+    const uint64_t host_floor = on_demand && tier_ ? tier_->free_floor() : 0;
+    if (!vis_.stage(pack_, fd_, on_demand, host_floor, err)) return false;
     vision_used();
     basalt::log::info("basalt mistral5", "image encoder staged: %.0f MiB in pinned RAM, %.0f MiB of device workspace",
                       (double) vis_.weights_bytes() / kMiB, (double) vis_.region_bytes() / kMiB);
