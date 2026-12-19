@@ -9,6 +9,21 @@
 
 namespace basalt::models::mistral5 {
 
+// Offsets in floats. DeltaProduct and the MLP each use two planes. Sparse attention only
+// needs QKV, then the indexer's normalized input (later the attention output) and the scores.
+// The final hidden rows survive the MTP key update beside its projection in the first plane.
+struct PromptPlanes {
+    size_t conv, att, scores, count;
+};
+
+inline PromptPlanes prompt_planes(size_t proj, size_t conv, size_t qkv, size_t att, size_t hidden, size_t scores) {
+    const auto aligned = [](size_t n) { return (n + 63) / 64 * 64; };
+    const size_t second = aligned(proj);
+    const size_t output = aligned(qkv);
+    const size_t index = output + aligned(std::max(att, hidden));
+    return {second, output, index, std::max(second + std::max(conv, hidden), index + scores)};
+}
+
 // A pass keeps the same window tail even when the memory budget reduces its chunk width.
 inline int pass_chunks(int rows, int width, int capacity, int tail) {
     const int count = std::min(capacity, (rows + width - 1) / width);

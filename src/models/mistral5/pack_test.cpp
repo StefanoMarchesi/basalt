@@ -98,6 +98,21 @@ void test_layout() {
     expect(m.relu2_cap == g.clamp && !expert_layer_exl3(ExpertLayer{39, 39, 0, 0}), "an MXFP4 layer stays gateless MXFP4");
 }
 
+void test_prompt_planes() {
+    for (size_t rows : {512, 768, 1024, 2048, 4096, 16384}) {
+        const size_t proj = rows * 18432, conv = rows * 16896, qkv = rows * 4608;
+        const size_t att = rows * 4096, hidden = rows * 3072, scores = 1u << 24;
+        const auto p = prompt_planes(proj, conv, qkv, att, hidden, scores);
+        expect(p.conv >= proj && p.conv + conv <= p.count, "DeltaProduct planes fit");
+        expect(p.conv >= 2 * hidden && p.conv + hidden <= p.count, "MTP retains the hidden rows");
+        expect(p.att >= qkv && p.scores >= p.att + att && p.scores + scores <= p.count, "attention planes fit");
+        expect(p.count < proj + conv + scores, "attention reuses the mixer scratch");
+    }
+    const auto p = prompt_planes(130, 32, 65, 16, 48, 1);
+    expect(p.conv == 192 && p.att == 128 && p.scores == 192 && p.count == 240,
+           "aligned planes hold a wider hidden row");
+}
+
 void test_scratch() {
     const Geometry g = geometry();
     const int64_t entries = 16 * g.n_used;
@@ -137,6 +152,7 @@ int main() {
     test_parse();
     test_layout();
     test_scratch();
+    test_prompt_planes();
     std::printf("mistral5 pack test: %d failure(s)\n", failures);
     return failures == 0 ? 0 : 1;
 }

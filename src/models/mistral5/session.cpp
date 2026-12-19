@@ -12,6 +12,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/prompt_products.hpp"
 
 #include <algorithm>
 
@@ -36,38 +37,40 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
     w.streams = f((int64_t) R * kStreams * E);
-    w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E), w.hn = f(R * E);
+    const bool chunk = R > kRows && !batch;
+    const bool shared = chunk && g.exl3_experts;
+    w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E);
+    if (!shared) w.hn = f(R * E);
     // In a prompt the routed experts finish before the mixer starts, and the shared MLP
     // follows it on the same stream. A decode window can run the two streams concurrently.
-    const bool chunk = R > kRows && !batch;
-    const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
+    const size_t proj = (size_t) R * proj_width(g);
 
     // A block uses either DeltaProduct or sparse attention.
     const int64_t att = (int64_t) R * g.n_head * g.head_dim, idx = (int64_t) R * g.idx_heads * g.idx_dim;
     const int64_t mlp = chunk && g.dense_requant ? (int64_t) R * g.mlp_width : 0;
     const int64_t conv = std::max({(int64_t) R * g.gdp.conv_cols(), chunk ? att : 0, mlp});
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
-    // The EXL3 scratch can span all three buffers. The mixer uses them together only after the experts finish.
-    const bool shared = chunk && g.exl3_experts;
     if (shared) {
-        const size_t first = (std::max(proj, (size_t) mlp * 4) + 255) / 256 * 256;
-        const size_t second = ((size_t) conv * 4 + 255) / 256 * 256;
-        const size_t bytes = first + second + w.score_cap * 4;
-        w.proj = (float*) a(std::max(bytes, ExpertBufs::hidden_bytes(g, R)));
+        const size_t qkv = att + (int64_t) R * 2 * g.head_dim;
+        const auto planes = prompt_planes(std::max(proj, (size_t) mlp), conv, qkv, att, R * E, w.score_cap);
+        w.proj = (float*) a(std::max(planes.count * sizeof(float), ExpertBufs::hidden_bytes(g, R)));
         if (w.proj) {
-            w.conv = w.proj + first / 4;
-            w.scores = w.conv + second / 4;
+            w.hn = w.conv = w.proj + planes.conv;
+            w.xln = w.att = w.proj + planes.att;
+            w.scores = w.proj + planes.scores;
         }
     } else {
-        w.proj = (float*) a(chunk ? std::max(proj, ExpertBufs::hidden_bytes(g, R)) : proj);
+        const size_t bytes = proj * sizeof(float);
+        w.proj = (float*) a(chunk ? std::max(bytes, ExpertBufs::hidden_bytes(g, R)) : bytes);
         w.conv = f(conv);
     }
     w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()));   // a prompt slice's rows also hold their inner products
     const int64_t out = std::max((int64_t) R * g.gdp.out_cols(), chunk ? idx : 0);
     w.go = f(out), w.gn = f(out);
-    w.xln = f(R * E), w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
+    if (!shared) w.xln = f(R * E);
+    w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
     w.qf = chunk ? w.gn : f(idx), w.qw = f((int64_t) R * kIdxMaxHeads);
-    w.att = chunk ? w.conv : f(att);
+    if (!shared) w.att = chunk ? w.conv : f(att);
     const int64_t wide = std::max<int64_t>({g.mlp_width, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
     w.ffh = f(RW * wide);
