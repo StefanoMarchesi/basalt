@@ -64,6 +64,13 @@ void test_parse() {
     expect(!parses(line(0, 39, 39), 2), "a missing layer is refused");
     expect(!parses(line(0, 39, 39) + line(0, 39, 39), 1), "a layer listed twice is refused");
     expect(!parses(line(1, 39, 39), 1), "a layer past the last is refused");
+    expect(!parses("0 4294967462 166 0 7", 1), "an oversized type cannot wrap to EXL3");
+    expect(!parses("0 166 166 0 7x", 1), "trailing junk in the blob size is refused");
+    const ExpertLayer mtp{166, 166, 34101788672ULL, 2378752};
+    expect(mtp.fits(35319709696ULL, 512), "the last expert ends at the section boundary");
+    expect(!mtp.fits(35319709695ULL, 512), "a truncated MTP layer is refused");
+    expect(!ExpertLayer{166, 166, UINT64_MAX, 7}.fits(100, 512), "the offset cannot wrap");
+    expect(!ExpertLayer{166, 166, 0, UINT64_MAX}.fits(100, 512), "the layer size cannot wrap");
     expect(!parses("0 39 39 0\n", 1), "a short line is refused");
 }
 

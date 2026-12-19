@@ -32,16 +32,16 @@ bool parse_expert_layout(const std::string& text, int n_layers, std::vector<Expe
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') continue;
         std::istringstream ls(line);
-        long long l = -1, gu = 0, dt = 0;
+        int l = -1, gu = 0, dt = 0;
         unsigned long long off = 0, by = 0;
         const bool read = (bool) (ls >> l >> gu >> dt >> off >> by);
         const bool mxfp4 = gu == kTypeMxfp4 && dt == kTypeMxfp4;
-        const bool exl3 = kernels::cpu::exl3_supported((int) gu) && kernels::cpu::exl3_supported((int) dt);
-        if (!read || !(mxfp4 || exl3) || l < 0 || l >= n_layers || seen[(size_t) l]) {
+        const bool exl3 = kernels::cpu::exl3_supported(gu) && kernels::cpu::exl3_supported(dt);
+        if (!read || !(ls >> std::ws).eof() || !(mxfp4 || exl3) || l < 0 || l >= n_layers || seen[(size_t) l]) {
             err = "experts.layout: bad line '" + line + "' (each layer once, MXFP4 39 39 or EXL3 160 + 2 K)";
             return false;
         }
-        experts[(size_t) l] = {(int) gu, (int) dt, off, by};
+        experts[(size_t) l] = {gu, dt, off, by};
         seen[(size_t) l] = true;
     }
     for (int l = 0; l < n_layers; ++l)
@@ -151,8 +151,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.n_moe = n_moe;
     if (g.n_embd % 256 || g.n_vocab <= 0 || g.n_ff % 256 || streams != kStreams || gk != kGdpK || gv != kGdpV ||
         g.gdp.n < 1 || g.gdp.n > kGdpMaxN || g.head_dim != kSdsaHeadDim || g.n_head > kSdsaMaxHeads ||
-        g.idx_dim != kIdxDim || g.idx_heads > kIdxMaxHeads || g.n_expert > 512 || g.n_used > 16 || g.n_latent % 256 ||
-        g.n_ff_exp % 256 || g.top_k <= 0 || g.top_k % 128) {
+        g.idx_dim != kIdxDim || g.idx_heads > kIdxMaxHeads || g.n_expert <= 0 || g.n_expert > 512 || g.n_used > 16 ||
+        g.n_latent % 256 || g.n_ff_exp % 256 || g.top_k <= 0 || g.top_k % 128) {
         err = path + ": a Mistral 5 geometry this engine does not run";
         return false;
     }
@@ -166,13 +166,21 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.type = t.get("type_id") ? (int) t.get("type_id")->num() : 0;
         if (const Json* sh = t.get("shape"))
             for (const Json& dd : sh->items) r.shape.push_back(dd.u64());
-        r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
+        const Json* offset = t.get("offset");
+        const Json* size = t.get("bytes");
         const core::ModelFile::Section* sec = p.file.find("gguf");
-        if (!sec || !t.get("offset")) {
+        if (!sec || !offset || offset->type != Json::Type::Int || offset->neg || !size || size->type != Json::Type::Int ||
+            size->neg) {
             err = path + ": tensor " + name + " has no place in the gguf section";
             return false;
         }
-        r.offset = sec->offset + t.get("offset")->u64();
+        const uint64_t off = offset->u64();
+        r.bytes = size->u64();
+        if (off > sec->bytes || r.bytes > sec->bytes - off) {
+            err = path + ": tensor " + name + " extends outside the gguf section";
+            return false;
+        }
+        r.offset = sec->offset + off;
         g.dense_requant = g.dense_requant || proj_requant_type(r.type);
         p.tensors.emplace(name, std::move(r));
     }
@@ -182,7 +190,14 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!p.file.read("experts.layout", text, err)) return false;
     if (!parse_expert_layout(std::string(text.begin(), text.end()), g.n_moe + (g.mtp_layers > 0 ? 1 : 0), p.experts, err))
         return false;
-    for (const ExpertLayer& el : p.experts) g.exl3_experts = g.exl3_experts || expert_layer_exl3(el);
+    for (size_t l = 0; l < p.experts.size(); ++l) {
+        const ExpertLayer& el = p.experts[l];
+        if (!el.fits(p.experts_range.bytes, g.n_expert)) {
+            err = path + ": experts.layout layer " + std::to_string(l) + " extends outside the experts section";
+            return false;
+        }
+        g.exl3_experts = g.exl3_experts || expert_layer_exl3(el);
+    }
     return true;
 }
 

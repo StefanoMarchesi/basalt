@@ -42,6 +42,12 @@ def requant(src: pathlib.Path, out: pathlib.Path, *extra: str):
 
 
 class Mxfp8Values(unittest.TestCase):
+    def test_source_ranges(self):
+        for name in ("output", "mtp.eh_proj", "token_embd"):
+            for off, size in ((-1, 1), (0, -1), (1, 132), (0.5, 1), (None, 132)):
+                with self.subTest(name=name, off=off, size=size), self.assertRaisesRegex(R.S.ConvertError, "tensor range"):
+                    R.Plan({name: {"type_id": R.MXFP8, "offset": off, "bytes": size}}, "q6_k", 132)
+
     def test_values_are_the_converters_blocks(self):
         rng = np.random.default_rng(1)
         x = (rng.standard_normal((16, 256)) * 0.03).astype(np.float32)

@@ -75,6 +75,10 @@ struct TensorRef {
 struct ExpertLayer {
     int gu_type = 0, d_type = 0;
     uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
+
+    bool fits(uint64_t bytes, int count) const {
+        return count > 0 && blob_bytes > 0 && offset <= bytes && blob_bytes <= (bytes - offset) / (uint64_t) count;
+    }
 };
 
 struct Pack {

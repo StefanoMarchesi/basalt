@@ -85,7 +85,12 @@ def _job(args):
 class Plan:
     """The rewritten tensors of a pack and what each costs."""
 
-    def __init__(self, tensors: dict, form: str):
+    def __init__(self, tensors: dict, form: str, gguf_bytes: int):
+        # Copied tensors and rewritten rows both read ranges relative to this section.
+        for name, info in tensors.items():
+            off, size = info.get("offset"), info.get("bytes")
+            if type(off) is not int or type(size) is not int or off < 0 or size < 0 or off + size > gguf_bytes:
+                raise S.ConvertError(f"{name}: invalid tensor range in the gguf section")
         # tensor -> its new form
         self.form = {n: form if form == "q6_k" or n.rsplit(".", 1)[-1] in IQ4_NL_ROLES else "q6_k" for n in targets(tensors)}
         for n in self.form:
@@ -123,9 +128,9 @@ def build(a, base: ModelFile, base_meta: dict) -> None:
         die("a mistral5 pack is requantized from its own MXFP8 values: --requant-dense-q6k takes only --dense-iq4-nl, "
             "--out, --workers and --force with it")
     tensors = base_meta["tensors"]
-    gguf_off, _ = base.section("gguf")
+    gguf_off, gguf_bytes = base.section("gguf")
     try:
-        plan = Plan(tensors, form)
+        plan = Plan(tensors, form, gguf_bytes)
     except S.ConvertError as e:
         die(str(e))
     if not plan.names:
