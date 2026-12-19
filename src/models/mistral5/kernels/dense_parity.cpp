@@ -2,12 +2,14 @@
 // (MXFP8, and a requantized pack's Q6_K and IQ4_NL) at the model's shapes, through the call the session makes
 // (kernels::native_mmvq against q8_1 activations):
 //   - each form against the FP64 product of its dequantized rows and the dequantized q8_1 activations;
+//   - chunk MMQ against the window and FP64, with a row moved across widths and positions;
 //   - a row's bits the same alone and in a window of 2, 4 or 16 rows;
 //   - Q6_K and MXFP8 of one float matrix against that matrix's FP64 product (what each form's rounding costs);
 //   - one microbench line a form and shape: the time a call over copies the cache does not hold, and the weights' GB/s.
 // And a requantized pack's token embedding: Q6_K rows gathered by kernels::iq_embed_rows at the model's width against the
 // reference dequantizer's rows, then replicated to the residual streams as a window's first step does.
 // Exit 77 without a GPU.
+#include "models/mistral5/prompt_products.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -57,6 +59,76 @@ std::vector<uint8_t> blocks_of(int type, const std::vector<float>& w, int rows, 
         for (int i = 2; i < 18; ++i) out[b + (size_t) i] = (uint8_t) rng();
     }
     return out;
+}
+
+// Random q8_1 rows with exactly representable scales isolate the reduction from the two quantizers' scale rounding.
+void chunk(const Shape& sh, int type, const uint8_t* w, const std::vector<float>& deq, cudaStream_t s) {
+    std::mt19937 rng(37);
+    namespace mmq = basalt::prefill::mmq;
+    const int N = sh.rows, K = sh.K, R = 321;
+    const char* form = ggml_type_name((ggml_type) type);
+    std::vector<float> x((size_t) R * K);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = (i % 32 ? (int) (rng() % 255) - 127 : 127) / 64.f;
+    float *dx = nullptr, *dy = nullptr;
+    void* q = nullptr;
+    int32_t *ids = nullptr, *bounds = nullptr;
+    cudaMalloc(&dx, x.size() * 4);
+    cudaMalloc(&dy, (size_t) R * N * 4);
+    cudaMalloc(&q, mmq::q8_bytes(R, K));
+    cudaMalloc(&ids, R * 4);
+    cudaMalloc(&bounds, 8);
+    mmq::Context ctx;
+    mmq::iota(ids, R, s);
+    std::vector<float> old(N), got(N), first(N);
+    std::vector<double> ref(N);
+    for (int r = 0; r < N; ++r)
+        for (int k = 0; k < K; ++k) ref[r] += (double) deq[(size_t) r * K + k] * x[k];
+    cudaMemcpyAsync(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice, s);
+    bk::native_quantize_q8_1(dx, q, K, 1, s);
+    bk::native_mmvq(type, w, q, dy, K, N, 1, s);
+    cudaMemcpyAsync(old.data(), dy, N * 4, cudaMemcpyDeviceToHost, s);
+    cudaStreamSynchronize(s);
+    double cpu = 0, window = 0, scale = 0, width = 0, cpu_rel = 0, window_rel = 0;
+    for (double v : ref) scale += v * v;
+    scale = std::sqrt(scale / N);
+    for (int n : {33, R}) {
+        const int32_t b[] = {0, n};
+        cudaMemcpyAsync(bounds, b, 8, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(dx + (size_t) (n - 1) * K, dx, K * 4, cudaMemcpyDeviceToDevice, s);
+        auto product = [&] { basalt::models::mistral5::prompt_mmq(ctx, type, w, N, K, dx, n, q, bounds, ids, dy, s); };
+        product();
+        for (int t : {0, n - 1}) {
+            cudaMemcpyAsync(got.data(), dy + (size_t) t * N, N * 4, cudaMemcpyDeviceToHost, s);
+            expect(cudaStreamSynchronize(s) == cudaSuccess, "chunk launch", form, N, K);
+            if (n == 33 && t == 0) first = got;
+            for (int r = 0; r < N; ++r) {
+                if (!std::isfinite(got[r])) { cpu = INFINITY; break; }
+                cpu = std::max(cpu, std::abs(got[r] - ref[r]));
+                window = std::max(window, std::abs((double) got[r] - old[r]));
+                width = std::max(width, std::abs((double) got[r] - first[r]));
+                cpu_rel = std::max(cpu_rel, std::abs(got[r] - ref[r]) / std::max(std::abs(ref[r]), 0.05 * scale));
+                window_rel = std::max(window_rel, std::abs((double) got[r] - old[r]) / std::max(std::abs((double) old[r]), 0.05 * scale));
+            }
+        }
+        if (n == R) {
+            cudaEvent_t a, z;
+            cudaEventCreate(&a);
+            cudaEventCreate(&z);
+            cudaEventRecord(a, s);
+            for (int i = 0; i < 10; ++i) product();
+            cudaEventRecord(z, s);
+            cudaEventSynchronize(z);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, a, z);
+            cudaEventDestroy(a);
+            cudaEventDestroy(z);
+            std::printf("%s %s chunk vs double max abs %.3e rel %.3e, window %.3e rel %.3e, width %.3e, "
+                        "%d rows %.2f us %.2f TFLOP/s\n", sh.name, form, cpu, cpu_rel, window, window_rel,
+                        width, n, ms * 100., 2. * N * K * n / (ms * 1e8));
+        }
+    }
+    expect(std::max({cpu, window, width}) < 1e-4 * scale, "chunk vs double, window and shifted row", form, N, K);
+    cudaFree(dx), cudaFree(dy), cudaFree(q), cudaFree(ids), cudaFree(bounds);
 }
 
 void run(const Shape& sh, cudaStream_t s, std::mt19937& rng) {
@@ -165,6 +237,7 @@ void run(const Shape& sh, cudaStream_t s, std::mt19937& rng) {
                     "%6.1f GB/s\n",
                     sh.name, rows, K, form, (double) blk.size() / 1048576.0, max_abs, max_rel, cost, us[0], (double) blk.size() / us[0] / 1e3,
                     us[1], (double) blk.size() / us[1] / 1e3);
+        if (type != GGML_TYPE_MXFP8) chunk(sh, type, d_w, deq, s);
         cudaFree(d_w);
     }
     cudaFree(d_x);

@@ -5,6 +5,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "models/mistral5/pack.hpp"
+#include "models/mistral5/prompt_products.hpp"
 
 #include <cstdio>
 #include <string>
@@ -112,6 +113,27 @@ void test_scratch() {
 }  // namespace
 
 int main() {
+    for (int width : {512, 768, 16384})
+        for (int tail : {32, 320}) {
+            expect(pass_chunks(width, width, 3, tail) == 1, "one full chunk");
+            expect(pass_chunks(width + 1, width, 3, tail) == 1, "one-row tail");
+            expect(pass_chunks(2 * width + tail, width, 3, tail) == 2, "short tail stays in windows");
+            expect(pass_chunks(2 * width + tail + 1, width, 3, tail) == 3, "long tail joins the pass");
+            expect(pass_chunks(4 * width + tail, width, 3, tail) == 3, "only the final pass leaves a tail");
+        }
+    for (int used = 1; used <= 16; ++used) {
+        const int limit = bk::kPlanMaxPairs / used;
+        for (int rows : {17, limit - 1, limit, limit + 1, 16384}) {
+            int left = rows;
+            while (left > 0) {
+                const int n = expert_plan_rows(left, used);
+                expect(n > 0 && n <= left && n * used <= bk::kPlanMaxPairs, "bounded EXL3 plan");
+                if (n <= 0) break;
+                left -= n;
+            }
+            expect(left == 0, "plans cover the chunk");
+        }
+    }
     test_parse();
     test_layout();
     test_scratch();

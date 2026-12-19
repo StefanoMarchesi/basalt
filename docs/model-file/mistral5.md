@@ -93,8 +93,8 @@ What the engine runs from it today:
 
 - One card only: a second card (`--gpu-mode peer`) is refused.
 - Decode, the MTP drafter and experts the CPU computes read the EXL3 bytes; their activations are the FP32 rows, not q8_1.
-- Prompts are read in decode windows, because the prompt path runs MXFP4 experts only, so a long prompt reads slower than
-  with the MXFP4 pack.
+- Prompt chunks stage the layer's complete blobs, including the transform vectors. EXL3 layers use grouped FP32
+  inputs and MXFP4 layers use the native W4A8 product. Each layer can have its own up and down offsets.
 
 ## Requantized projections and embedding
 
@@ -117,5 +117,5 @@ python3 tools/convert/convert.py --requant-dense-q6k PACK.basalt [--dense-iq4-nl
   from; `--verify` against the release does not apply to such a pack.
 
 The language model's tensors outside the experts take 4.26 GiB as Q6_K and 3.71 GiB with `--dense-iq4-nl`, against
-5.79 GiB. The engine reads every prompt of such a pack in decode windows, because the prompt path runs MXFP8 projections only.
+5.79 GiB. Prompt chunks use MMQ for Q6_K and IQ4_NL projections, including the MTP input.
 What the rounding costs: [precision](../precision/mistral5.md#requantized-projections-and-embedding).

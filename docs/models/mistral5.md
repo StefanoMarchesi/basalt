@@ -34,8 +34,7 @@ python3 tools/convert/convert.py \
   the vision tower: BF16 as stored. Norms, convolutions, residual logits and router biases: F32.
 - The tokenizer (Tekken) and the model's settings come from `tekken.json` and `params.json`.
 - For a machine short of memory, `convert.py --requant-dense-q6k` rewrites a pack's projections as Q6_K or IQ4_NL and its
-  embedding as Q6_K ([model file](../model-file/mistral5.md#requantized-projections-and-embedding)): 1.5 to 2.1 GiB less, uncalibrated and not scored, and
-  prompts read in decode windows.
+  embedding as Q6_K ([model file](../model-file/mistral5.md#requantized-projections-and-embedding)): 1.5 to 2.1 GiB less, uncalibrated and not scored.
 
 ## Architecture
 
@@ -67,9 +66,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
   once for the pass while each chunk keeps its own residual streams and positions.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
-  The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
-  int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
-  as decode windows.
+  MXFP8 projections and MXFP4 experts use FP8 block-scaled products. Requantized projections use MMQ and
+  EXL3 layers use grouped products on the staged or resident blobs. Only the EXL3 plan splits at 4,096 pairs.
+  The DeltaProduct state advances in token order across chunks. Shorter reads use decode windows.
+  See [prompt validation](../precision/mistral5-prefill.md) for the comparison procedure.
 - **Decode:** windows of up to 16 rows. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
   rows beside it: drafting gives plain decoding's tokens.

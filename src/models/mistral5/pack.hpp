@@ -28,6 +28,7 @@ struct Geometry {
     std::string pattern;
     std::vector<Block> blocks;
     int n_embd = 0, n_ff = 0, n_vocab = 0;
+    int64_t mlp_width = 0;   ///< widest dense or shared MLP hidden row
     int64_t context_length = 0;
     float rms_eps = 1e-5f;
     // SDSA

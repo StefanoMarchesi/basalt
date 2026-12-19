@@ -44,14 +44,15 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.proj = (float*) a(chunk ? std::max(proj, ExpertBufs::hidden_bytes(g, R)) : proj);
     // A block uses either DeltaProduct or sparse attention.
     const int64_t att = (int64_t) R * g.n_head * g.head_dim, idx = (int64_t) R * g.idx_heads * g.idx_dim;
-    w.conv = f(std::max((int64_t) R * g.gdp.conv_cols(), chunk ? att : 0));
+    const int64_t mlp = chunk && g.dense_requant ? (int64_t) R * g.mlp_width : 0;
+    w.conv = f(std::max({(int64_t) R * g.gdp.conv_cols(), chunk ? att : 0, mlp}));
     w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()));   // a prompt slice's rows also hold their inner products
     const int64_t out = std::max((int64_t) R * g.gdp.out_cols(), chunk ? idx : 0);
     w.go = f(out), w.gn = f(out);
     w.xln = f(R * E), w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
     w.qf = chunk ? w.gn : f(idx), w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = chunk ? w.conv : f(att);
-    const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
+    const int64_t wide = std::max<int64_t>({g.mlp_width, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
     w.ffh = f(RW * wide);
     w.xq = a(q8_bytes(RW, wide));

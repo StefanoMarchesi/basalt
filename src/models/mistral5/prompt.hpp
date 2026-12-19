@@ -3,8 +3,8 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The squared ReLU of the MLPs
-// and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
+// card's from the tier, the others staged two layers ahead. EXL3 layers read the same staging with grouped float inputs.
+// Q6_K and IQ4_NL projections use MMQ with q8_1 rows and share the mixer's scratch for MLP activations. The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
 #pragma once
@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 namespace basalt::kernels {
@@ -34,7 +35,7 @@ struct ExpertBufs {
     void* sort_scr = nullptr;
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
-    /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
+    /// The largest expert or MLP scratch sharing the mixer's projection.
     static size_t hidden_bytes(const Geometry& g, int rows);
 };
 
@@ -83,10 +84,10 @@ public:
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     /// The first two MoE layers' staging copies, at a chunk's start.
     void start(cudaStream_t st);
-    /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
-    void mx8(const Proj& m, const float* x, int rows, float* y, cudaStream_t st);
+    /// y [rows][m.rows] = x [rows][m.K] . m^T in the projection's stored format.
+    void dense(const Proj& m, const float* x, int rows, float* y, cudaStream_t st);
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
-    /// product's epilogue to MXFP8 planes, never to FP32 rows.
+    /// product to MXFP8 planes for an MXFP8 pair, otherwise through FP32 scratch.
     void mlp(const Proj& up, const Proj& down, const float* x, int rows, float* y, cudaStream_t st);
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
@@ -95,12 +96,8 @@ public:
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
-    /// A MoE layer's latent rows `lat` [rows][n_latent] rounded to its experts' MXFP8 input planes (lat_planes()).
-    void latent(const float* lat, int rows, cudaStream_t st);
-    const void* lat_planes() const { return xq_lat_; }
-    /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
-    /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
-    void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// Each layer reads its own latent format and releases staging after the last chunk.
+    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
@@ -120,12 +117,15 @@ private:
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;
     bool began_ = false;
+    bool windows_only_ = false;   // no MMQ tile for a requantized projection
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
     int plan_rows_ = 0;
-    void* xq_ = nullptr;                             // MXFP8 planes of a product's input
+    void* xq_ = nullptr;                             // MXFP8 planes or MMQ q8_1 blocks
+    std::unique_ptr<prefill::mmq::Context> mmq_;
+    int32_t* identity_ = nullptr;
     uint16_t* xb_ = nullptr;                         // a BF16 product's input rows
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;

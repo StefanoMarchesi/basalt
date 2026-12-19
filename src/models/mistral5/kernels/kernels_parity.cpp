@@ -8,6 +8,8 @@
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "models/mistral5/prompt_products.hpp"
+#include "exl3_reference.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
@@ -262,6 +264,70 @@ void test_residual() {
 }
 
 // ---- 2. the DeltaProduct --------------------------------------------------------------------------------------------
+void test_prompt_exl3() {
+    using namespace exl3_reference;
+    namespace bk = basalt::kernels;
+    constexpr int used = 10, ne = 512, limit = bk::kPlanMaxPairs / used, rows = limit + 1;
+    cpu::NativeFmt f;
+    std::string err;
+    if (!gateless_fmt(6, 8, f, err)) { expect(false, err.c_str()); return; }
+    auto layout = bk::native_expert_layout(f.gu_type, f.d_type, GH, GF);
+    bk::native_expert_gateless(layout, kCap);
+    std::mt19937 rng(110);
+    std::vector<uint8_t> blobs(f.bytes * used);
+    for (int i = 0; i < used; ++i) random_gateless_blob(f, blobs.data() + i * f.bytes, rng);
+    auto* weights = dev(blobs);
+    std::vector<unsigned long long> table(ne);
+    for (int i = 0; i < ne; ++i) table[i] = (unsigned long long) (weights + i % used * f.bytes);
+    std::vector<int32_t> ids(rows * used);
+    for (int i = 0; i < rows * used; ++i) ids[i] = i % ne;
+    std::vector<float> x;
+    gateless_inputs(x, rows, rng);
+    std::copy_n(x.data(), GH, x.data() + limit * GH);
+    std::copy_n(ids.data(), used, ids.data() + limit * used);
+    auto *tab = dev(table), *ptr = zeros<unsigned long long>(ne);
+    auto *choices = dev(ids), *start = zeros<int32_t>(ne + 2), *ng = zeros<int32_t>(1);
+    auto *dst = zeros<int32_t>(limit * used), *tok = zeros<int32_t>(limit * used);
+    auto* scr = zeros<uint8_t>(bk::native_expert_scratch_bytes(layout, limit * used));
+    auto *lat = dev(x), *out = zeros<float>(rows * used * GH);
+    const auto run = [&] {
+        prompt_exl3(layout, ne, used, tab, choices, lat, rows, ptr, start, ng, dst, tok, scr, out, nullptr);
+    };
+    run();
+    const auto got = host(out, rows * used * GH);
+    for (int r = 0; r < rows; r += kRows) {
+        const int n = std::min(kRows, rows - r);
+        bk::moe_plan(choices + r * used, n, used, ne, tab, ptr, start, ng, dst, tok, nullptr);
+        bk::native_expert_grouped(layout, ptr, start, ng, dst, tok, n * used, n * used, lat + r * GH, scr,
+                                  out + r * used * GH, nullptr);
+    }
+    const auto window = host(out, got.size());
+    expect(got == window, "EXL3 plans match every window and slot");
+    expect(std::equal(got.begin(), got.begin() + used * GH, got.end() - used * GH), "EXL3 plan tail uses local rows");
+    GatelessRef ref;
+    ref.decode(f, blobs.data());
+    std::vector<double> want(GH);
+    ref.run(f, blobs.data(), x.data(), want.data());
+    double abs = 0, scale = 0, delta = 0;
+    for (int i = 0; i < GH; ++i) {
+        abs = std::max(abs, std::fabs(got[i] - want[i]));
+        scale += want[i] * want[i];
+    }
+    for (size_t i = 0; i < got.size(); ++i) delta = std::max(delta, std::fabs((double) got[i] - window[i]));
+    scale = std::sqrt(scale / GH);
+    double rel = 0, window_rel = 0;
+    for (int i = 0; i < GH; ++i)
+        rel = std::max(rel, std::fabs(got[i] - want[i]) / std::max(std::fabs(want[i]), 0.05 * scale));
+    for (size_t i = 0; i < got.size(); ++i)
+        window_rel = std::max(window_rel, std::fabs((double) got[i] - window[i]) / std::max(std::fabs((double) window[i]), 0.05 * scale));
+    expect(rel < 2e-3, "EXL3 prompt vs double");
+    const double us = time_us(run, 3);
+    std::printf("EXL3 %d rows vs double max abs %.3e rel %.3e, window %.3e rel %.3e, %.1f us %.2f TFLOP/s\n",
+                rows, abs, rel, delta, window_rel, us, 4. * rows * used * GH * GF / (us * 1e6));
+    cudaFree(weights), cudaFree(tab), cudaFree(ptr), cudaFree(choices), cudaFree(start), cudaFree(ng);
+    cudaFree(dst), cudaFree(tok), cudaFree(scr), cudaFree(lat), cudaFree(out);
+}
+
 void test_gdp() {
     GdpShape s;
     s.heads = 4;   // the release's 24 heads are 24 of these; fewer keep the host reference short
@@ -426,6 +492,16 @@ void test_gdp() {
         std::printf("gdp_scan vs FP64: output %.2e state %.2e; gdp_scan_prompt: output %.2e state %.2e\n", rel_err(out, oref, 1e-2),
                     rel_err(host(d_S, S.size()), S, 1e-2), rel_err(host(d_o2, oref.size()), oref, 1e-2),
                     rel_err(host(d_S2, S.size()), S, 1e-2));
+        // Continue a chunk from its committed state, including a one-row final slice.
+        const auto whole = host(d_o2, oref.size()), state = host(d_S2, S.size());
+        cudaMemcpy(d_S2, S0.data(), S0.size() * sizeof(float), cudaMemcpyHostToDevice);
+        for (int r : {0, 17, R - 1}) {
+            const int n = r == 0 ? 17 : r == 17 ? R - 18 : 1;
+            gdp_scan_prompt(d_conv + (size_t) r * C, d_abw + (size_t) r * LW, LW, d_S2, d_S2, n, s,
+                            d_o2 + (size_t) r * H * kGdpV, nullptr);
+        }
+        expect(host(d_o2, oref.size()) == whole, "prompt scan preserves every row across chunks");
+        expect(host(d_S2, S.size()) == state, "prompt scan preserves the committed state across chunks");
         cudaFree(d_abw), cudaFree(d_S2), cudaFree(d_o2);
     }
 
@@ -958,6 +1034,7 @@ int main() {
     try {
         test_residual();
         test_gdp();
+        test_prompt_exl3();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
         test_topk_split();

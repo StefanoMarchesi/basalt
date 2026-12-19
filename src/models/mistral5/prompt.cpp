@@ -1,6 +1,8 @@
 // src/models/mistral5/prompt.cpp - the prompt path's buffers, its borrowing from the tier, its products and the staging
 // of the experts off the card (prompt.hpp).
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/prompt_products.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -21,13 +23,21 @@
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
+namespace mmq = basalt::prefill::mmq;
 namespace mx = basalt::prefill::mxfp8;
 
 namespace {
 
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
-constexpr int kTypeMxfp4 = 39;
+size_t input_bytes(const Geometry& g, int rows) {
+    const int64_t wide = std::max({(int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd, (int64_t) g.gdp.out_cols()});
+    const size_t mx_bytes = mx::act_bytes(rows, wide);
+    if (!g.dense_requant) return mx_bytes;
+    const int64_t cols = std::max(wide, g.mlp_width);
+    return std::max({mx_bytes, mx::act_bytes(rows, cols), mmq::q8_bytes(rows, cols)});
+}
+
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 
@@ -114,6 +124,15 @@ bool PromptPath::open_bounce(std::string& err) {
 }
 
 bool PromptPath::init(std::string& err) {
+    if (m_.geo().dense_requant) {
+        for (const auto& [name, t] : m_.pack().tensors) {
+            if (!proj_requant_type(t.type) || t.shape.size() != 2 || name == "token_embd") continue;
+            if (!mmq::fits(t.type, t.shape[1])) {
+                windows_only_ = true;
+                break;
+            }
+        }
+    }
     if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "cannot create the prompt's copy stream";
         return false;
@@ -142,11 +161,11 @@ bool PromptPath::init(std::string& err) {
 uint64_t PromptPath::work_bytes(int rows) const {
     const Geometry& g = m_.geo();
     const int64_t R = rows, P = R * g.n_used, LT = g.n_latent;
-    const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
     Work w;
     uint64_t sum = 0;
     work_layout(w, g, rows, m_.context(), nullptr, &sum);
-    sum += mx::act_bytes(R, wide);
+    sum += input_bytes(g, rows);
+    if (g.dense_requant) sum += R * sizeof(int32_t);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
@@ -157,10 +176,10 @@ uint64_t PromptPath::work_bytes(int rows) const {
 cudaError_t PromptPath::alloc_all() {
     const Geometry& g = m_.geo();
     const int64_t R = rows_, P = R * g.n_used, LT = g.n_latent;
-    const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
     bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
     const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
-    xq_ = a(mx::act_bytes(R, wide));
+    xq_ = a(input_bytes(g, rows_));
+    if (g.dense_requant) identity_ = (int32_t*) a(R * sizeof(int32_t));
     bounds1_ = (int32_t*) a(8);
     blk1_ = (int32_t*) a(8);
     eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
@@ -182,6 +201,7 @@ cudaError_t PromptPath::alloc_all() {
 }
 
 void PromptPath::free_all() {
+    mmq_.reset();
     for (void* p : bufs_) cudaFree(p);
     bufs_.clear();
     if (staging_) cudaFree(staging_);
@@ -202,6 +222,10 @@ void PromptPath::use(int s) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
+    if (windows_only_) {
+        windows = true;
+        return true;
+    }
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
@@ -319,8 +343,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (pass_cap() > 1)
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_);
-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
-    bk::native_expert_gateless(L, g.clamp);
+    if (g.dense_requant) {
+        mmq_ = std::make_unique<mmq::Context>();
+        mmq::iota(identity_, rows_, st);
+    }
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
@@ -343,7 +369,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 ram_[(size_t) l].push_back(x);
             }
             up[(size_t) l * NE + e] = dev;
-            dn[(size_t) l * NE + e] = dev + L.down_off;
+            dn[(size_t) l * NE + e] = dev + m_.expert_layout(l).down_off;
         }
     }
     cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
@@ -499,8 +525,12 @@ mx::Product PromptPath::one(const Proj& m, const void* act, int rows) const {
     return p;
 }
 
-void PromptPath::mx8(const Proj& m, const float* x, int rows, float* y, cudaStream_t st) {
+void PromptPath::dense(const Proj& m, const float* x, int rows, float* y, cudaStream_t st) {
     plan_rows(rows, st);
+    if (proj_requant_type(m.type)) {
+        prompt_mmq(*mmq_, m.type, m.w, m.rows, m.K, x, rows, xq_, bounds1_, identity_, y, st);
+        return;
+    }
     mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
     mx::Product p = one(m, xq_, rows);
     p.dst = y;
@@ -509,6 +539,13 @@ void PromptPath::mx8(const Proj& m, const float* x, int rows, float* y, cudaStre
 }
 
 void PromptPath::mlp(const Proj& up, const Proj& down, const float* x, int rows, float* y, cudaStream_t st) {
+    if (proj_requant_type(up.type) || proj_requant_type(down.type)) {
+        // The mixer is finished. Its projection and convolution buffers hold the two sides of the activation.
+        dense(up, x, rows, w_->proj, st);
+        relu2(w_->proj, w_->conv, (int64_t) rows * up.rows, m_.geo().clamp, st);
+        dense(down, w_->conv, rows, y, st);
+        return;
+    }
     plan_rows(rows, st);
     mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
     mx::Product u = one(up, xq_, rows);
@@ -555,7 +592,11 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
 }
 
 size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
-    return std::max(mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff));
+    size_t bytes = std::max(mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.mlp_width));
+    if (g.dense_requant) bytes = std::max(bytes, (size_t) rows * g.mlp_width * sizeof(float));
+    if (g.exl3_experts)
+        bytes = std::max(bytes, bk::exl3_expert_scratch_bytes(expert_plan_rows(rows, g.n_used) * g.n_used, g.n_latent, g.n_ff_exp));
+    return bytes;
 }
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
@@ -594,18 +635,21 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     mx::run(dn, st);
 }
 
-void PromptPath::latent(const float* lat, int rows, cudaStream_t st) {
-    const int LT = m_.geo().n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
-}
-
-void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
-    const int NE = g.n_expert;
+    const int NE = g.n_expert, LT = g.n_latent, k = g.n_used;
+    const bool exl3 = expert_layer_exl3(m_.pack().experts[(size_t) l]);
+    const auto* blobs = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
+    if (!exl3) mx::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st);
+    if (exl3) {
+        Work& w = *w_;
+        prompt_exl3(m_.expert_layout(l), NE, k, blobs, ids, lat, rows, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst,
+                    w.ex_tok, w.proj, out, st);
+    } else {
+        expert_products(g, eb_, blobs, reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE),
+                        xq_lat_, rows, ids, rows, (int64_t) rows * k, out, st);
+    }
     if (staging_ && !hold_) {   // only the last chunk releases the layer's staging
         cudaEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);

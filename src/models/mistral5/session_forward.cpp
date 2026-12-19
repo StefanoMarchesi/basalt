@@ -121,7 +121,7 @@ void Session::embed_all(Work& w, int rows) {
 
 void Session::dense(Work& w, const Proj& m, const float* x, int rows, float* y, bool quantize) {
     if (prompt_rows(rows)) {   // a prompt chunk: the tensor cores
-        prompt_->mx8(m, x, rows, y, stream_);
+        prompt_->dense(m, x, rows, y, stream_);
         return;
     }
     if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
@@ -265,10 +265,9 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
-    if (prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
+    if (prompt_rows(rows)) {   // a prompt chunk: every expert on the card or staged
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
-        prompt_->latent(w.lat, rows, stream_);
-        prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
+        prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
         moe_route(w, mw, x, rows, ring);
         decode_own(w, mw, rows);

@@ -6,10 +6,10 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/prompt_products.hpp"
 
 #include <algorithm>
 #include <cstring>
-#include <limits>
 
 namespace basalt::models::mistral5 {
 
@@ -25,6 +25,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     const bool tail = rows <= chunk_from();
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
+        // A window can move experts. Drop the staging tables before it runs and keep the whole tail in windows.
+        if (prompt_->began() && !prompt_end(err)) return false;
+        windows = true;
         rows = std::min(kRows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
@@ -35,8 +38,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
     // chunk's rows, states and caches go as they would one chunk after the other
     const int R = prompt_->chunk_rows();
-    int S = std::max(1, std::min(prompt_->pass_cap(), (rows + R - 1) / R));
-    if (S > 1 && rows - (S - 1) * R <= kRows) --S;   // a window-sized tail uses the window kernels
+    const int S = pass_chunks(rows, R, prompt_->pass_cap(), chunk_from());
     rows = std::min(rows, S * R);
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
@@ -115,12 +117,9 @@ bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); 
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
-// The prompt path's products run MXFP4 experts and MXFP8 projections only: a pack with EXL3 experts or requantized
-// projections reads every prompt in windows.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
-    if (g_.exl3_experts || g_.dense_requant) return std::numeric_limits<int>::max();
-    return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
+    return m_.tier()->all_on_main() ? 2 * kRows : kCopiedFrom;
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle

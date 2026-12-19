@@ -285,6 +285,7 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
     w.layer = layer;
     const TensorRef* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
+    pack_.geo.mlp_width = std::max(pack_.geo.mlp_width, sf);
     return (w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err)) &&
            (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
            (w.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) &&
@@ -299,6 +300,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "mistral5: " + err};
+    pack_.geo.mlp_width = pack_.geo.n_ff;
     flags_ = req;
     // the MTP block's experts are the pack's last layer: without the drafter nothing reads them, so the tier leaves them out
     // (idea from #3131 by Amekn)
@@ -317,12 +319,6 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     }
     // the second card's kernels and its card-to-card exchange run MXFP4 experts only
     if (exl3 && req.gpus.cards.size() > 1) return fail("EXL3 experts run on one card: drop the second card from --gpu");
-    if (exl3)
-        basalt::log::info("basalt mistral5", "EXL3 experts: prompts read in decode windows (the prompt path runs MXFP4 "
-                                             "experts only)");
-    if (g.dense_requant)
-        basalt::log::info("basalt mistral5", "Q6_K or IQ4_NL projections: prompts read in decode windows (the prompt path "
-                                             "runs MXFP8 projections only)");
     desc_.arch = "mistral5";
     desc_.n_layers = (int64_t) g.blocks.size();
     desc_.n_embd = g.n_embd;
