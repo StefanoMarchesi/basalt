@@ -1,6 +1,7 @@
 // include/basalt/kernels/cpu/swiglu.hpp - the SwiGLU of the CPU's expert rows: one expression for every row kernel.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 
 namespace basalt::kernels::cpu {
@@ -25,6 +26,12 @@ static inline float swiglu(const SwiGlu& s, float g, float u) {
         u = std::fmax(std::fmin(u, s.limit), -s.limit);
     }
     return (g / (1.f + std::exp(-g))) * u;
+}
+
+/// A gateless expert's squared ReLU with the soft clamp: h = relu(cap tanh(u / cap))^2, as the card's grouped experts.
+static inline float relu2_capped(float u, float cap) {
+    const float v = std::max(cap * std::tanh(u / cap), 0.f);
+    return v * v;
 }
 
 }  // namespace basalt::kernels::cpu

@@ -279,6 +279,21 @@ void exl3_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act*
     else rows_scalar(k2, w, n_in, a, nt, out, r0, r1);
 }
 
+Exl3Vecs exl3_vecs(const NativeFmt& f, const uint8_t* blob) noexcept {
+    const size_t v = 2 * (size_t) (f.n_embd + f.n_ff);   // one matrix's suh and svh
+    const uint8_t* end = blob + f.bytes;
+    Exl3Vecs r;
+    r.suh_d = end - v;
+    r.svh_d = r.suh_d + 2 * f.n_ff;
+    r.suh_u = end - 2 * v;
+    r.svh_u = r.suh_u + 2 * f.n_embd;
+    if (f.relu2_cap <= 0.f) {
+        r.suh_g = end - 3 * v;
+        r.svh_g = r.suh_g + 2 * f.n_embd;
+    }
+    return r;
+}
+
 namespace {
 
 struct Scratch {
@@ -295,12 +310,13 @@ int up128(int r) { return (r + kExl3Had - 1) / kExl3Had * kExl3Had; }
 // one group of at most kExl3MaxTokens tokens, rows [r0, r1) already rounded
 void gu_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt, float* const* ff,
               int r0, int r1) {
-    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
-    const uint8_t* vec = blob + f.bytes - f.tail;
-    const uint8_t* suh[2] = {vec, vec + 2 * (ne + nf)};
-    const uint8_t* svh[2] = {vec + 2 * ne, vec + 2 * (2 * ne + nf)};
+    const int ne = (int) f.n_embd;
+    const Exl3Vecs vs = exl3_vecs(f, blob);
+    const uint8_t* suh[2] = {vs.suh_g, vs.suh_u};
+    const uint8_t* svh[2] = {vs.svh_g, vs.svh_u};
+    const bool gateless = f.relu2_cap > 0.f;
     Scratch& s = scratch();
-    for (int m = 0; m < 2; ++m) {
+    for (int m = gateless ? 1 : 0; m < 2; ++m) {
         const Exl3Act* ap[kExl3MaxTokens];
         float* vp[kExl3MaxTokens];
         for (int t = 0; t < nt; ++t) {
@@ -311,6 +327,11 @@ void gu_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float*
         exl3_rows(isa, f.gu_type, blob + (m ? f.up_off : 0), ne, ap, nt, vp, r0, r1);
         for (int t = 0; t < nt; ++t) exl3_finish(isa, s.v[m][t], svh[m], r0, r1);
     }
+    if (gateless) {
+        for (int t = 0; t < nt; ++t)
+            for (int r = r0; r < r1; ++r) ff[t][r] = relu2_capped(s.v[1][t][r], f.relu2_cap);
+        return;
+    }
     const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
     for (int t = 0; t < nt; ++t)
         for (int r = r0; r < r1; ++r) ff[t][r] = swiglu(glu, s.v[0][t][r], s.v[1][t][r]);
@@ -318,16 +339,16 @@ void gu_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float*
 
 void down_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt,
                 float* const* out, int r0, int r1) {
-    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
-    const uint8_t* vec = blob + f.bytes - f.tail + 4 * (ne + nf);   // suh_d, then svh_d
+    const int nf = (int) f.n_ff;
+    const Exl3Vecs vs = exl3_vecs(f, blob);
     Scratch& s = scratch();
     const Exl3Act* ap[kExl3MaxTokens];
     for (int t = 0; t < nt; ++t) {
-        exl3_prep(isa, h[t], vec, nf, s.a[t]);
+        exl3_prep(isa, h[t], vs.suh_d, nf, s.a[t]);
         ap[t] = &s.a[t];
     }
     exl3_rows(isa, f.d_type, blob + f.down_off, nf, ap, nt, out, r0, r1);
-    for (int t = 0; t < nt; ++t) exl3_finish(isa, out[t], vec + 2 * nf, r0, r1);
+    for (int t = 0; t < nt; ++t) exl3_finish(isa, out[t], vs.svh_d, r0, r1);
 }
 
 }  // namespace
@@ -346,13 +367,13 @@ void exl3_gu_rows_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, cons
     r0 = up16(r0);
     r1 = up16(r1);
     if (r0 >= r1) return;
-    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
-    const uint8_t* vec = blob + f.bytes - f.tail;
-    const uint8_t* suh[2] = {vec, vec + 2 * (ne + nf)};
+    const int ne = (int) f.n_embd;
+    const Exl3Vecs vs = exl3_vecs(f, blob);
+    const uint8_t* suh[2] = {vs.suh_g, vs.suh_u};
     Scratch& s = scratch();
     for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
         const int n = std::min(nt - t0, kExl3MaxTokens);
-        for (int m = 0; m < 2; ++m) {
+        for (int m = f.relu2_cap > 0.f ? 1 : 0; m < 2; ++m) {
             const Exl3Act* ap[kExl3MaxTokens];
             for (int t = 0; t < n; ++t) {
                 exl3_prep(isa, x[t0 + t], suh[m], ne, s.a[t]);
@@ -371,7 +392,7 @@ void exl3_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, 
     const int ne = (int) f.n_embd;
     for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
         const int n = std::min(nt - t0, kExl3MaxTokens);
-        exl3_rows(isa, f.gu_type, blob, ne, g_act + t0, n, g_out + t0, r0, r1);
+        if (f.relu2_cap <= 0.f) exl3_rows(isa, f.gu_type, blob, ne, g_act + t0, n, g_out + t0, r0, r1);
         exl3_rows(isa, f.gu_type, blob + f.up_off, ne, u_act + t0, n, u_out + t0, r0, r1);
     }
 }
@@ -381,8 +402,8 @@ void exl3_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob
     r0 = up128(r0);
     r1 = up128(r1);
     if (r0 >= r1) return;
-    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
-    const uint8_t* svh_d = blob + f.bytes - f.tail + 4 * (ne + nf) + 2 * nf;
+    const int nf = (int) f.n_ff;
+    const uint8_t* svh_d = exl3_vecs(f, blob).svh_d;
     for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
         const int n = std::min(nt - t0, kExl3MaxTokens);
         exl3_rows(isa, f.d_type, blob + f.down_off, nf, d_act + t0, n, out + t0, r0, r1);
@@ -392,10 +413,17 @@ void exl3_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob
 
 void exl3_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt,
                            float* const* g_buf, float* const* u_buf, float* const* ff) {
-    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
-    const uint8_t* vec = blob + f.bytes - f.tail;
-    const uint8_t* svh_g = vec + 2 * ne;
-    const uint8_t* svh_u = vec + 2 * (2 * ne + nf);
+    const int nf = (int) f.n_ff;
+    const Exl3Vecs vs = exl3_vecs(f, blob);
+    if (f.relu2_cap > 0.f) {
+        for (int t = 0; t < nt; ++t) {
+            exl3_finish(isa, u_buf[t], vs.svh_u, 0, nf);
+            for (int r = 0; r < nf; ++r) ff[t][r] = relu2_capped(u_buf[t][r], f.relu2_cap);
+        }
+        return;
+    }
+    const uint8_t* svh_g = vs.svh_g;
+    const uint8_t* svh_u = vs.svh_u;
     const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
     for (int t = 0; t < nt; ++t) {
         exl3_finish(isa, g_buf[t], svh_g, 0, nf);

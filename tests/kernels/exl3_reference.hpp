@@ -7,6 +7,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -100,6 +101,65 @@ struct Ref {
         matrix_d(d, v + 4 * (H + FF), v + 4 * (H + FF) + 2 * FF, FF, H, hh.data(), y);
     }
 };
+
+// A gateless squared-ReLU expert (mistral5's routed experts): blob [up | down | suh_u svh_u suh_d svh_d] at a 768-wide
+// latent and 4096 inner values, h = relu(cap tanh(u / cap))^2.
+constexpr int GH = 768, GF = 4096;
+constexpr float kCap = 16.f;
+
+inline bool gateless_fmt(int k2u, int k2d, cpu::NativeFmt& f, std::string& err) {
+    if (!cpu::native_fmt(cpu::kExl3TypeBase + k2u, cpu::kExl3TypeBase + k2d, GH, GF, f, err)) return false;
+    if (!cpu::native_fmt_gateless(f, kCap)) {
+        err = "native_fmt_gateless refused an EXL3 layer";
+        return false;
+    }
+    return true;
+}
+
+inline void random_gateless_blob(const cpu::NativeFmt& f, uint8_t* blob, std::mt19937& rng) {
+    const size_t tr = f.bytes - f.tail;
+    for (size_t i = 0; i < tr; ++i) blob[i] = (uint8_t) rng();
+    std::uniform_real_distribution<float> su(0.004f, 0.02f), sv(0.6f, 1.6f);
+    uint8_t* v = blob + tr;
+    const int n[4] = {GH, GF, GF, GH};
+    for (int m = 0; m < 4; ++m)
+        for (int i = 0; i < n[m]; ++i, v += 2) put_f16(v, ((rng() & 1) ? -1.f : 1.f) * (m % 2 ? sv(rng) : su(rng)));
+}
+
+struct GatelessRef {
+    std::vector<float> u, d;   // inner matrices
+    void decode(const cpu::NativeFmt& f, const uint8_t* blob) {
+        u.resize((size_t) GH * GF);
+        d.resize((size_t) GH * GF);
+        cpu::exl3_dequant_inner(f.gu_type, blob + f.up_off, GH, GF, u.data());
+        cpu::exl3_dequant_inner(f.d_type, blob + f.down_off, GF, GH, d.data());
+    }
+    // y = down(relu2(up x)); `capped` counts the inner values past the cap
+    void run(const cpu::NativeFmt& f, const uint8_t* blob, const float* x, double* y, int* capped = nullptr) const {
+        const uint8_t* v = blob + f.bytes - f.tail;
+        std::vector<double> xd(x, x + GH), uu((size_t) GF);
+        matrix_d(u, v, v + 2 * GH, GH, GF, xd.data(), uu.data());
+        for (int r = 0; r < GF; ++r) {
+            const double a = std::max(kCap * std::tanh(uu[(size_t) r] / kCap), 0.0);
+            if (capped) *capped += std::fabs(uu[(size_t) r]) > kCap;
+            uu[(size_t) r] = a * a;
+        }
+        matrix_d(d, v + 2 * (GH + GF), v + 2 * (GH + 2 * GF), GF, GH, uu.data(), y);
+    }
+};
+
+// latent rows: random values with a few large ones, at three scales a token so that one token's up values stay below
+// the cap, and the others' pass it more and more often
+inline void gateless_inputs(std::vector<float>& x, int nt, std::mt19937& rng) {
+    std::normal_distribution<float> nd(0.f, 1.f);
+    x.resize((size_t) nt * GH);
+    for (auto& v : x) v = nd(rng);
+    for (int t = 0; t < nt; ++t) {
+        const float s = t % 3 == 0 ? 1.f : t % 3 == 1 ? 12.f : 40.f;
+        for (int i = 0; i < 8; ++i) x[(size_t) t * GH + 90 * i + 7] = (i & 1 ? -1.f : 1.f) * (40.f + (float) t);
+        for (int i = 0; i < GH; ++i) x[(size_t) t * GH + i] *= s;
+    }
+}
 
 inline void inputs(std::vector<float>& x, int nt, std::mt19937& rng) {
     std::normal_distribution<float> nd(0.f, 1.f);

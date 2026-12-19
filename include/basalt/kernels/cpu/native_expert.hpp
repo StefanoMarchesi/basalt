@@ -42,7 +42,8 @@ struct NativeFmt {
     size_t up_off = 0, down_off = 0;    ///< inside the blob
     size_t bytes = 0;                   ///< the whole blob
     size_t tail = 0;                    ///< NVFP4: the blob's last 16 bytes, FP32 {s_gate, s_up, s_down, 0};
-                                        ///< EXL3: its six fp16 vectors suh_g svh_g suh_u svh_u suh_d svh_d
+                                        ///< EXL3: its six fp16 vectors suh_g svh_g suh_u svh_u suh_d svh_d (gateless:
+                                        ///< the last four)
     size_t act_bytes = 0, h_bytes = 0;  ///< activation sizes (n_embd of gu_act, n_ff of d_act)
     float swiglu_limit = 0.f;           ///< > 0: gate capped at it and up clamped to +-it before the product
     float gate_softcap = 0.f, up_softcap = 0.f;   ///< > 0: the softcapped SwiGLU (swiglu.hpp); the caller sets them
@@ -55,9 +56,10 @@ struct NativeFmt {
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit = 0.f, int up_type = -1);
 
-/// `f` (from native_fmt) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h = relu(cap tanh(u /
-/// cap))^2.
-void native_fmt_gateless(NativeFmt& f, float cap);
+/// `f` (from native_fmt) as a gateless expert: n_ff up rows at the blob's start, then the down rows (EXL3: then the four
+/// vectors suh_u svh_u suh_d svh_d); h = relu(cap tanh(u / cap))^2.  False when the types have no gateless form (the
+/// STQ-Trellis PAIR1 types).
+bool native_fmt_gateless(NativeFmt& f, float cap);
 
 /// The bytes between two tokens' activations where the loaded expert layout (expert_layout.hpp) decides them: kNativeActBytes,
 /// or the widest `act_bytes` of the layout's layers when that is more (EXL3), rounded up to 64.  Valid once the layout is loaded.

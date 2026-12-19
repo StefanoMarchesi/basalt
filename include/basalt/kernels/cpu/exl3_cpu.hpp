@@ -9,7 +9,8 @@
 // bits that end at its last bit. Step t is input kExl3Perm[t] / 16, output kExl3Perm[t] % 16 of the tile.
 // The mul1 codebook maps a state s to fp16(fma(1024 + S, 0x1eee, 0xc931)), S = bytesum(s * 0x83DCD12D mod 2^32).
 // Type id kExl3TypeBase + 2 K. An expert blob is [gate | up | down | suh_g svh_g suh_u svh_u suh_d svh_d], each matrix
-// output-major: tile (kt, nt) at nt * n_in/16 + kt. The arithmetic is the same on every ISA: see exl3_cpu.cpp.
+// output-major: tile (kt, nt) at nt * n_in/16 + kt; a gateless one (NativeFmt::relu2_cap > 0, h = relu(c tanh(u /
+// c))^2) is [up | down | suh_u svh_u suh_d svh_d]. The arithmetic is the same on every ISA: see exl3_cpu.cpp.
 #pragma once
 
 #include <cstddef>
@@ -43,6 +44,15 @@ inline size_t exl3_matrix_bytes(int type, int64_t n_in, int64_t n_out) noexcept 
 }
 /// Bytes of an expert blob's six fp16 vectors.
 inline size_t exl3_vec_bytes(int64_t n_embd, int64_t n_ff) noexcept { return (size_t) (6 * (n_embd + n_ff)); }
+/// Bytes of a gateless expert blob's four fp16 vectors.
+inline size_t exl3_gateless_vec_bytes(int64_t n_embd, int64_t n_ff) noexcept { return (size_t) (4 * (n_embd + n_ff)); }
+
+/// An expert blob's fp16 scale vectors, counted from its end, where a gated and a gateless blob keep up's and down's
+/// alike; suh_g and svh_g are null for a gateless blob.
+struct Exl3Vecs {
+    const uint8_t *suh_g = nullptr, *svh_g = nullptr, *suh_u, *svh_u, *suh_d, *svh_d;
+};
+Exl3Vecs exl3_vecs(const NativeFmt& f, const uint8_t* blob) noexcept;
 
 enum class Exl3Isa : int { scalar = 0, avx2 = 1, avx512 = 2, neon = 3 };
 Exl3Isa exl3_isa();
@@ -153,7 +163,8 @@ void stq_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const f
                    float* const* out, int r0, int r1);
 
 /// Gate, up and SwiGLU of one expert blob: ff[t][r] = silu(g) * u over the 128-row blocks that start in [r0, r1);
-/// x[t] is the token's n_embd floats.
+/// x[t] is the token's n_embd floats.  A gateless blob: ff[t][r] = relu2_capped(u) (swiglu.hpp), here and in the raw,
+/// prepped and finish forms below (the gate's arguments unused there).
 void exl3_gu_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt,
                   float* const* ff, int r0, int r1);
 /// Raw pre-Hadamard gate and up rows over the 16-row tiles that start in [r0, r1), for finer pool splitting;

@@ -316,11 +316,14 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     return true;
 }
 
-void native_fmt_gateless(NativeFmt& f, float cap) {
+bool native_fmt_gateless(NativeFmt& f, float cap) {
+    if (stq_pair_supported(f.gu_type) || stq_pair_supported(f.d_type)) return false;
+    if (exl3_supported(f.gu_type)) f.tail = exl3_gateless_vec_bytes(f.n_embd, f.n_ff);
     f.relu2_cap = cap;
     f.up_off = 0;
     f.down_off = f.up_row * (size_t) f.n_ff;
     f.bytes = f.down_off + f.d_row * (size_t) f.n_embd + f.tail;
+    return true;
 }
 
 size_t native_act_stride() {
@@ -375,7 +378,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
-    if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
+    if (f.relu2_cap > 0.f && !exl3_supported(f.gu_type)) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
         NativeFmt u = f;
         u.relu2_cap = 0.f;
         u.d_type = f.up_type;
@@ -386,12 +389,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.n_embd = f.n_ff;
         u.tail = 0;
         native_down_rows(u, blob, act, nt, ff, r0, r1);
-        const float c = f.relu2_cap;
         for (int t = 0; t < nt; ++t)
-            for (int r = r0; r < r1; ++r) {
-                const float v = std::max(c * std::tanh(ff[t][r] / c), 0.f);
-                ff[t][r] = v * v;
-            }
+            for (int r = r0; r < r1; ++r) ff[t][r] = relu2_capped(ff[t][r], f.relu2_cap);
         return;
     }
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {

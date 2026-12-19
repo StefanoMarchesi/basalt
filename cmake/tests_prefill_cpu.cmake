@@ -173,6 +173,11 @@ if(BUILD_TESTING)
   add_executable(exl3_cpu_parity tests/kernels/exl3_cpu_parity.cpp)
   target_link_libraries(exl3_cpu_parity PRIVATE kernels_cpu)
   basalt_cpu_test(NAME exl3_cpu_parity COMMAND exl3_cpu_parity)
+  # the gateless EXL3 experts (squared ReLU, no gate rows) on every ISA and through the pool, against a double reference
+  add_executable(exl3_gateless_cpu_parity tests/kernels/exl3_gateless_cpu_parity.cpp)
+  target_link_libraries(exl3_gateless_cpu_parity PRIVATE kernels_cpu)
+  basalt_cpu_test(NAME exl3_gateless_cpu_parity COMMAND exl3_gateless_cpu_parity)
+  set_tests_properties(exl3_gateless_cpu_parity PROPERTIES TIMEOUT 300)
   # the STQ-Trellis (PAIR1) codec and experts: the shipped fixture tiles, every ISA bit for bit, a double reference
   add_executable(stq_pair1_parity tests/kernels/stq_pair1_parity.cpp)
   target_link_libraries(stq_pair1_parity PRIVATE kernels_cpu)
