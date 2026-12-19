@@ -222,6 +222,10 @@ private:
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
     bool check(std::string& err);
     void dense(Work& w, const Proj& m, const float* x, int rows, float* y, bool quantize = true);
+    /// out [rows][n_embd] = the embeddings of the device tokens `tok`: a BF16 table's rows widened, a Q6_K table's dequantized.
+    void embed(const int32_t* tok, int rows, float* out);
+    /// The embeddings of w.io's first `rows` tokens into every stream of w.streams (a Q6_K table's rows pass through w.hn).
+    void embed_all(Work& w, int rows);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);

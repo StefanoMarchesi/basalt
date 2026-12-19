@@ -1,6 +1,6 @@
 // src/models/mistral5/model.hpp - a loaded Mistral 5 pack: the dense weights on the main card (MXFP8 products as released
 // or rounded once from BF16, or a requantized pack's Q6_K or IQ4_NL blocks; the router, the latent projections and the
-// small products BF16), the token embedding in mapped host memory, the routed experts (MXFP4 as released, or EXL3) where
+// small products BF16), the token embedding (BF16, or Q6_K in a requantized pack) in mapped host memory, the routed experts (MXFP4 as released, or EXL3) where
 // core::ExpertTier places them.
 #pragma once
 
@@ -103,8 +103,13 @@ public:
     const kernels::NativeExpertLayout& expert_layout(int l) const { return ex_layouts_[(size_t) l]; }
     const std::vector<BlockWeights>& blocks() const { return blocks_; }
     const MtpWeights* mtp() const { return mtp_ ? &mtp_w_ : nullptr; }
-    const uint16_t* embedding() const { return embd_dev_; }
-    const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
+    /// The token embedding as the card reads it (mapped host memory, or VRAM): rows of BF16 (type 30), or of Q6_K blocks
+    /// (type 14) in a requantized pack, embedding_row_bytes() each.
+    const void* embedding() const { return embd_dev_; }
+    int embedding_type() const { return embd_type_; }
+    size_t embedding_row_bytes() const { return embd_row_; }
+    /// Token `id`'s embedding as FP32 in `out` (host, n_embd values); false when its row could not be read from the card.
+    bool embedding_row(int64_t id, float* out) const;
     const Proj& head() const { return head_; }
     /// The MTP block's head: the rows of the draft vocabulary's tokens (draft_map: a row's token), else the whole head
     /// (draft_map null).
@@ -174,8 +179,10 @@ private:
     bool mtp_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_;
-    uint16_t* embd_host_ = nullptr;
-    uint16_t* embd_dev_ = nullptr;
+    uint8_t* embd_host_ = nullptr;   // null when the table is in VRAM
+    uint8_t* embd_dev_ = nullptr;
+    int embd_type_ = 30;
+    size_t embd_row_ = 0;
     Proj head_;
     Proj dhead_;
     int32_t* dmap_ = nullptr;

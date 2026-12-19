@@ -20,6 +20,10 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
+namespace {
+constexpr int kEmbdBf16 = 30;   // the token embedding's type as released (a requantized pack's: Q6_K)
+}
+
 // A call's tokens and positions (pos0..) to the card.
 void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     const int slot = (int) (stage_n_++ % kStage);
@@ -62,13 +66,13 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
-                embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                embed_all(w_, rows);
                 body(w_, rows, head, keys, true);
             } else {
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                    embed_all(w_, rows);
                     body(w_, rows, head, keys, true);
                     ok = gr.end(stream_, err) && gr.launch(stream_, err);
                 }
@@ -79,7 +83,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     err.clear();
                     graphs_.clear();
                     nocapture_.insert(key);
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                    embed_all(w_, rows);
                     body(w_, rows, head, keys, true);
                     ok = true;
                 }
@@ -97,6 +101,22 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
     return ok && check(err) && !ex->failed(err);
+}
+
+void Session::embed(const int32_t* tok, int rows, float* out) {
+    if (m_.embedding_type() == kEmbdBf16)
+        embed_rows(static_cast<const uint16_t*>(m_.embedding()), tok, rows, g_.n_embd, out, stream_);
+    else
+        bk::iq_embed_rows(m_.embedding_type(), m_.embedding(), m_.embedding_row_bytes(), tok, rows, g_.n_embd, out, stream_);
+}
+
+void Session::embed_all(Work& w, int rows) {
+    if (m_.embedding_type() == kEmbdBf16) {
+        embed_streams(static_cast<const uint16_t*>(m_.embedding()), w.io, rows, g_.n_embd, w.streams, stream_);
+        return;
+    }
+    embed(w.io, rows, w.hn);
+    replicate_streams(w.hn, rows, g_.n_embd, w.streams, stream_);
 }
 
 void Session::dense(Work& w, const Proj& m, const float* x, int rows, float* y, bool quantize) {

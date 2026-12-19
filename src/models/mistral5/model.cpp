@@ -7,6 +7,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
@@ -14,6 +15,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/ggml/ggml.h"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -30,6 +32,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <iterator>
 
 namespace basalt::models::mistral5 {
@@ -57,6 +60,7 @@ constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f,
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
+constexpr int kTypeQ6K = 14;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
@@ -152,6 +156,25 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
     kernels::gather_rows(head_.w, rb, dctx_ids_ + (at - dbase_), k, const_cast<uint8_t*>(dhead_.w) + at * rb, s);
     basalt::kernels::mx_screen_pack_rows(dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
     cudaMemcpyAsync(dmap_ + at, dctx_ids_ + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
+}
+
+bool Mistral5Model::embedding_row(int64_t id, float* out) const {
+    const int E = pack_.geo.n_embd;
+    std::vector<uint8_t> raw(embd_row_);
+    if (embd_host_) std::memcpy(raw.data(), embd_host_ + (size_t) id * embd_row_, embd_row_);
+    else if (core::device_copy(raw.data(), embd_dev_ + (size_t) id * embd_row_, embd_row_, cudaMemcpyDeviceToHost) != cudaSuccess)
+        return false;
+    if (embd_type_ == kTypeQ6K) {
+        ggml_get_type_traits(GGML_TYPE_Q6_K)->to_float(raw.data(), out, E);
+        return true;
+    }
+    for (int i = 0; i < E; ++i) {   // BF16: the high half of the FP32
+        uint16_t h;
+        std::memcpy(&h, raw.data() + (size_t) i * 2, 2);
+        const uint32_t u = (uint32_t) h << 16;
+        std::memcpy(out + i, &u, 4);
+    }
+    return true;
 }
 
 void* Mistral5Model::device_buf(uint64_t bytes) {
@@ -318,10 +341,15 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const int file = reads.file_fd(fd_);
     const int64_t E = g.n_embd, V = g.n_vocab;
 
-    // the token embedding: BF16 rows in mapped host memory, gathered by the card (in VRAM when host pinning fails)
+    // the token embedding: BF16 rows, or a requantized pack's Q6_K rows, in mapped host memory, gathered by the card (in VRAM
+    // when host pinning fails)
     {
         const TensorRef* t = pack_.find("token_embd");
-        if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd is not BF16 [n_vocab][n_embd]");
+        const bool q6k = t && t->type == kTypeQ6K && E % 256 == 0;
+        embd_row_ = q6k ? basalt::kernels::iq_row_bytes(kTypeQ6K, E) : (size_t) E * 2;
+        if (!t || !(t->type == kTypeBF16 || q6k) || t->bytes != (uint64_t) V * embd_row_)
+            return fail("token_embd is not BF16 or Q6_K [n_vocab][n_embd]");
+        embd_type_ = t->type;
         core::LoadItem it;
         it.file = file;
         it.off = t->offset;
@@ -330,8 +358,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt mistral5", "the token embedding",
                                         [&](uint64_t b) { return device_buf(b); }, embd, err))
             return fail(err);
-        embd_host_ = static_cast<uint16_t*>(embd.host);
-        embd_dev_ = static_cast<uint16_t*>(embd.dev);
+        embd_host_ = static_cast<uint8_t*>(embd.host);
+        embd_dev_ = static_cast<uint8_t*>(embd.dev);
         reads.add(it);
     }
     if (!proj("output", V, E, reads, file, head_, err, false) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
@@ -445,7 +473,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                       "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
                       (double) weight_bytes_ / (double) kGiB, exl3 ? (mxfp4 ? "MXFP4, EXL3" : "EXL3") : "MXFP4",
                       (double) on_card / (double) kGiB, (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
-                      (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
+                      (double) V * (double) embd_row_ / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
                       kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};
 }

@@ -5,9 +5,13 @@
 //   - a row's bits the same alone and in a window of 2, 4 or 16 rows;
 //   - Q6_K and MXFP8 of one float matrix against that matrix's FP64 product (what each form's rounding costs);
 //   - one microbench line a form and shape: the time a call over copies the cache does not hold, and the weights' GB/s.
+// And a requantized pack's token embedding: Q6_K rows gathered by kernels::iq_embed_rows at the model's width against the
+// reference dequantizer's rows, then replicated to the residual streams as a window's first step does.
 // Exit 77 without a GPU.
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/mistral5/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -169,6 +173,56 @@ void run(const Shape& sh, cudaStream_t s, std::mt19937& rng) {
     cudaFree(d_y1);
 }
 
+// A Q6_K embedding table's rows for a window's tokens (repeats and the table's ends among them).
+void run_embedding(cudaStream_t s, std::mt19937& rng) {
+    using namespace basalt::models::mistral5;
+    const int E = 3072, V = 512, R = kRows;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> table((size_t) V * E);
+    for (float& v : table) v = 0.02f * nd(rng);
+    const size_t row_b = bk::iq_row_bytes(GGML_TYPE_Q6_K, E);
+    std::vector<uint8_t> blk(row_b * V);
+    expect(row_b == ggml_row_size(GGML_TYPE_Q6_K, E) && ggml_quantize_chunk(GGML_TYPE_Q6_K, table.data(), blk.data(), 0, V, E) == blk.size(),
+           "a Q6_K row's bytes", "q6_K", V, E);
+    std::vector<int32_t> tok((size_t) R);
+    for (int32_t& t : tok) t = (int32_t) (rng() % V);
+    tok[0] = 0, tok[1] = V - 1, tok[2] = tok[3];
+    uint8_t* d_t = nullptr;
+    int32_t* d_tok = nullptr;
+    float *d_x = nullptr, *d_s = nullptr;
+    cudaMalloc(&d_t, blk.size());
+    cudaMalloc(&d_tok, (size_t) R * 4);
+    cudaMalloc(&d_x, (size_t) R * E * 4);
+    cudaMalloc(&d_s, (size_t) R * kStreams * E * 4);
+    cudaMemcpy(d_t, blk.data(), blk.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_tok, tok.data(), (size_t) R * 4, cudaMemcpyHostToDevice);
+    bk::iq_embed_rows(GGML_TYPE_Q6_K, d_t, row_b, d_tok, R, E, d_x, s);
+    replicate_streams(d_x, R, E, d_s, s);
+    cudaStreamSynchronize(s);
+    std::vector<float> x((size_t) R * E), st((size_t) R * kStreams * E), ref((size_t) E);
+    cudaMemcpy(x.data(), d_x, x.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(st.data(), d_s, st.size() * 4, cudaMemcpyDeviceToHost);
+    double max_abs = 0, max_fmt = 0;
+    bool same = true;
+    for (int r = 0; r < R; ++r) {
+        ggml_get_type_traits(GGML_TYPE_Q6_K)->to_float(blk.data() + (size_t) tok[(size_t) r] * row_b, ref.data(), E);
+        for (int i = 0; i < E; ++i) {
+            max_abs = std::max(max_abs, (double) std::fabs(x[(size_t) r * E + i] - ref[(size_t) i]));
+            max_fmt = std::max(max_fmt, (double) std::fabs(ref[(size_t) i] - table[(size_t) tok[(size_t) r] * E + i]));
+        }
+        for (int k = 0; k < kStreams; ++k)
+            same = same && std::memcmp(&st[((size_t) r * kStreams + k) * E], &x[(size_t) r * E], (size_t) E * 4) == 0;
+    }
+    expect(max_abs == 0, "iq_embed_rows gives the reference dequantizer's rows", "q6_K", V, E);
+    expect(same, "every stream holds the token's row", "q6_K", V, E);
+    std::printf("embedding  [%5d][%5d] q6_K   %d tokens: max abs %.2e against the dequantized rows, %.2e against the float table "
+                "(values of 0.02 RMS)\n", V, E, R, max_abs, max_fmt);
+    cudaFree(d_t);
+    cudaFree(d_tok);
+    cudaFree(d_x);
+    cudaFree(d_s);
+}
+
 }  // namespace
 
 int main() {
@@ -178,6 +232,7 @@ int main() {
     cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
     std::mt19937 rng(11);
     for (const Shape& sh : kShapes) run(sh, s, rng);
+    run_embedding(s, rng);
     cudaStreamDestroy(s);
     std::printf("mistral5_dense_parity: %d failures\n", failures);
     return failures ? 1 : 0;
