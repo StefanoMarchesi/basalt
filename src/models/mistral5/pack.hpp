@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include <cstdint>
@@ -39,6 +40,7 @@ struct Geometry {
     // MoE
     int n_expert = 0, n_used = 0, n_ff_exp = 0, n_latent = 0, n_moe = 0;
     float routed_scale = 1.f, clamp = 16.f;
+    bool exl3_experts = false;   ///< some expert layer is EXL3 (the others MXFP4)
     // MTP
     int mtp_layers = 0, mtp_depth = 0;
     // vision
@@ -67,6 +69,8 @@ struct TensorRef {
     uint64_t bytes = 0;
 };
 
+/// An expert layer's blobs: MXFP4 [up | down] (types 39 / 39) or gateless EXL3 [up | down | suh_u svh_u suh_d svh_d] (types
+/// 160 + 2 K, up and down each its own K).
 struct ExpertLayer {
     int gu_type = 0, d_type = 0;
     uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
@@ -87,6 +91,14 @@ struct Pack {
 
 /// The blocks of a layer pattern (M, *, - and E letters); false with `err` on a letter or order this engine does not run.
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err);
+
+/// The experts.layout text's `layer gu_type d_type offset blob_bytes` lines: one for each of `n_layers` layers, of a type
+/// pair this engine runs. False with `err` otherwise.
+bool parse_expert_layout(const std::string& text, int n_layers, std::vector<ExpertLayer>& experts, std::string& err);
+/// Whether a layer's experts are EXL3 (their kernels read the latent rows as floats, not q8_1).
+bool expert_layer_exl3(const ExpertLayer& el);
+/// A layer's experts as the grouped kernels read them: its types' layout, gateless with the model's clamp.
+kernels::NativeExpertLayout expert_layout(const Geometry& g, const ExpertLayer& el);
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Mistral 5 pack, is malformed or has a layout this engine
 /// does not run.

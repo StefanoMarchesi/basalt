@@ -1,6 +1,7 @@
 // src/models/mistral5/pack.cpp - reads the Mistral 5 pack's meta section.
 #include "models/mistral5/pack.hpp"
 
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/model/pack_json.hpp"
 
 #include <sstream>
@@ -14,6 +15,42 @@ using namespace basalt::model::pack_json;
 constexpr int kTypeMxfp4 = 39;
 
 }  // namespace
+
+bool expert_layer_exl3(const ExpertLayer& el) { return kernels::cpu::exl3_supported(el.gu_type); }
+
+kernels::NativeExpertLayout expert_layout(const Geometry& g, const ExpertLayer& el) {
+    kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
+    kernels::native_expert_gateless(L, g.clamp);
+    return L;
+}
+
+bool parse_expert_layout(const std::string& text, int n_layers, std::vector<ExpertLayer>& experts, std::string& err) {
+    std::istringstream in(text);
+    std::string line;
+    experts.assign((size_t) n_layers, ExpertLayer{});
+    std::vector<bool> seen((size_t) n_layers, false);
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream ls(line);
+        long long l = -1, gu = 0, dt = 0;
+        unsigned long long off = 0, by = 0;
+        const bool read = (bool) (ls >> l >> gu >> dt >> off >> by);
+        const bool mxfp4 = gu == kTypeMxfp4 && dt == kTypeMxfp4;
+        const bool exl3 = kernels::cpu::exl3_supported((int) gu) && kernels::cpu::exl3_supported((int) dt);
+        if (!read || !(mxfp4 || exl3) || l < 0 || l >= n_layers || seen[(size_t) l]) {
+            err = "experts.layout: bad line '" + line + "' (each layer once, MXFP4 39 39 or EXL3 160 + 2 K)";
+            return false;
+        }
+        experts[(size_t) l] = {(int) gu, (int) dt, off, by};
+        seen[(size_t) l] = true;
+    }
+    for (int l = 0; l < n_layers; ++l)
+        if (!seen[(size_t) l]) {
+            err = "experts.layout lists no experts for layer " + std::to_string(l);
+            return false;
+        }
+    return true;
+}
 
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err) {
     blocks.clear();
@@ -142,29 +179,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     p.experts_range = p.file.range("experts");
     std::vector<uint8_t> text;
     if (!p.file.read("experts.layout", text, err)) return false;
-    std::istringstream in(std::string(text.begin(), text.end()));
-    std::string line;
-    const int n_layers = g.n_moe + (g.mtp_layers > 0 ? 1 : 0);
-    p.experts.assign((size_t) n_layers, ExpertLayer{});
-    std::vector<bool> seen((size_t) n_layers, false);
-    while (std::getline(in, line)) {
-        if (line.empty() || line[0] == '#') continue;
-        std::istringstream ls(line);
-        long long l, gu, dt;
-        unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
-            err = "experts.layout: bad line '" + line + "'";
-            return false;
-        }
-        p.experts[(size_t) l] = {(int) gu, (int) dt, off, by};
-        seen[(size_t) l] = true;
-    }
-    for (int l = 0; l < n_layers; ++l)
-        if (!seen[(size_t) l]) {
-            err = "experts.layout lists no experts for layer " + std::to_string(l);
-            return false;
-        }
+    if (!parse_expert_layout(std::string(text.begin(), text.end()), g.n_moe + (g.mtp_layers > 0 ? 1 : 0), p.experts, err))
+        return false;
+    for (const ExpertLayer& el : p.experts) g.exl3_experts = g.exl3_experts || expert_layer_exl3(el);
     return true;
 }
 
