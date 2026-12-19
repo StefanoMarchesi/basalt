@@ -17,7 +17,8 @@ target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session 
   kernels_cpu mmq prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
-  add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp)
+  add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp
+    src/models/mistral5/kernels/head_screen_parity.cpp)
   target_include_directories(mistral5_kernels_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels ${_gpu_include_directories})
   target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels kernels_cpu ${_gpu_runtime_target})
