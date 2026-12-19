@@ -100,6 +100,7 @@ struct LoadRequest {
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
+    int vision_idle_s = 0;            ///< A positive timeout stages the encoder on demand.
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
@@ -516,6 +517,8 @@ public:
     virtual void images_begin(const std::vector<ImageKvHold>& holds) { (void) holds; }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
+    /// Whether the idle loop should wake again to release the image encoder.
+    virtual bool vision_idle_step() { return false; }
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as
     /// encode_image gave it.
     virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid) {

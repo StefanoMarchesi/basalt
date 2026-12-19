@@ -155,6 +155,9 @@ no-capture.flag = {models = ["qwen4exp"]}
 no-capture.help = "run the layers directly instead of replaying graphs"
 no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Needs `--no-pool`."}
 vision.help = "--serve takes images and videos, encoded in this process (it reads the model\nfile's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\nfor the encoder and give them back refilled"
+vision-idle-s.flag = {value = "N", type = "int", min = 0, default = 0, models = ["mistral5"]}
+vision-idle-s.help = "--vision dynamic: stage the encoder on the first image and release its weights after N idle seconds"
+vision-idle-s.doc = {binary = "engine", type = "integer (seconds)", default = "0 (off)", text = "With dynamic vision, stage the image encoder on demand and release its pinned weights after this many seconds without images."}
 vision-external.help = "--serve takes images whose embeddings come from basalt-vision --model FILE\n(GENI requests)"
 vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
 no-prompt-skip.flag = {models = ["deepseek41"]}

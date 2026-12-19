@@ -233,6 +233,7 @@ public:
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};
     /// The model's expert counts so far (none for a dense model).
+    virtual bool vision_idle_step() { return false; }
     virtual LookupCounts lookup_counts() { return {}; }
     /// Whether a request in a slot may carry a logit bias (the model applies each slot's own to its windows).
     virtual bool slot_logit_bias() { return false; }

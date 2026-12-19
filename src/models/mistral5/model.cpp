@@ -12,6 +12,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
@@ -86,6 +87,30 @@ Mistral5Model::~Mistral5Model() {
 }
 
 model::PeerHooks* Mistral5Model::peer() const { return tier_.get(); }
+
+bool Mistral5Model::stage_vision(std::string& err) {
+    if (vis_.staged()) return true;
+    const core::OnDevice on_device(device_);
+    const bool on_demand = flags_.vision_idle_s > 0;
+    const uint64_t host_floor = on_demand && tier_ ? tier_->free_floor() : 0;
+    if (!vis_.stage(pack_, fd_, on_demand, host_floor, err)) return false;
+    vision_used();
+    basalt::log::info("basalt mistral5", "image encoder staged: %.0f MiB in pinned RAM, %.0f MiB of device workspace",
+                      (double) vis_.weights_bytes() / kMiB, (double) vis_.region_bytes() / kMiB);
+    return true;
+}
+
+void Mistral5Model::vision_used() { vision_last_use_ = std::chrono::steady_clock::now(); }
+
+bool Mistral5Model::vision_idle_step() {
+    if (flags_.vision_idle_s <= 0 || !vis_.staged()) return false;
+    if (std::chrono::steady_clock::now() - vision_last_use_ < std::chrono::seconds(flags_.vision_idle_s)) return true;
+    const core::OnDevice on_device(device_);
+    const uint64_t bytes = vis_.weights_bytes();
+    vis_.release();
+    basalt::log::info("basalt mistral5", "image encoder released: %.0f MiB of pinned RAM are back", (double) bytes / kMiB);
+    return false;
+}
 
 bool Mistral5Model::experts_off() const { return experts_ && experts_->off_card(); }
 
@@ -425,9 +450,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
-        if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
-        basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
-                          "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
+        if (req.vision_idle_s <= 0 && !stage_vision(err)) return fail("vision: " + err);
     }
 
     // the context: what the weights leave, less the card's spare

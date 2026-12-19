@@ -207,6 +207,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::serve: o.serve = true; break;
     case Flag::reproducible: o.reproducible = true; break;
     case Flag::vision: o.vision = true; o.vision_in_engine = true; break;
+    case Flag::vision_idle_s: o.vision_idle_s = (int) v.number; break;
     case Flag::vision_external: o.vision = true; break;
     case Flag::prompt_cache: o.prompt_cache = (int) v.number; break;
     case Flag::conversation_cache_dir: o.conversation_cache_dir = text; break;
