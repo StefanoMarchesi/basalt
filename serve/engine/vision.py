@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import shutil
 import subprocess
@@ -15,7 +14,7 @@ import queue
 from pathlib import Path
 from typing import NamedTuple
 
-from serve.engine import lifeline
+from serve.engine import image_scale, lifeline
 from serve.engine.image_source import VIDEO, ImageSources, load_image
 from serve.util.console import tagged
 
@@ -416,50 +415,9 @@ class Vision:
         except Exception:  # noqa: BLE001 - any failure leaves the image as it was sent
             return False
 
-    @staticmethod
-    def _passthrough_format(data: bytes) -> str | None:
-        """The decoder's native format matching `data`'s header, or None."""
-        if data[:3] == b"\xff\xd8\xff":
-            return "JPEG"
-        if data[:8] == b"\x89PNG\r\n\x1a\n":
-            return "PNG"
-        if data[:2] == b"BM":
-            return "BMP"
-        if data[:6] in (b"GIF87a", b"GIF89a"):
-            return "GIF"
-        return None
-
-    @staticmethod
-    def _exceeds_pixel_cap(data: bytes, fmt: str, max_pixels: int) -> bool:
-        """Header-only check whether a native-format image exceeds `max_pixels` without decoding pixels.
-        A decompression bomb returns True so _converted refuses it before loading pixels; a corrupt header returns
-        False so the decoder reports its own error."""
-        try:
-            import io
-            from PIL import Image
-        except ImportError:
-            raise ValueError("resizing images (--vision-max-pixels) needs Pillow "
-                             "(python -m pip install pillow)") from None
-        try:
-            with Image.open(io.BytesIO(data), formats=[fmt]) as im:
-                return im.width * im.height > max_pixels
-        except Image.DecompressionBombError:
-            return True
-        except Exception:  # noqa: BLE001 - corrupt native header: leave to the decoder's own error
-            return False
-
-    @staticmethod
-    def _scaled_size(width: int, height: int, max_pixels: int) -> tuple[int, int]:
-        """Aspect-preserving dimensions within `max_pixels` without upscaling."""
-        scale = math.sqrt(max_pixels / (width * height))
-        nw = max(1, min(width, int(width * scale)))
-        nh = max(1, min(height, int(height * scale)))
-        if nw * nh > max_pixels:
-            if nw >= nh:
-                nw = max(1, max_pixels // nh)
-            else:
-                nh = max(1, max_pixels // nw)
-        return nw, nh
+    _passthrough_format = staticmethod(image_scale.passthrough_format)
+    _exceeds_pixel_cap = staticmethod(image_scale.exceeds_pixel_cap)
+    _scaled_size = staticmethod(image_scale.scaled_size)
 
     @staticmethod
     def normalize(data: bytes, max_pixels: int | None = None) -> bytes:
