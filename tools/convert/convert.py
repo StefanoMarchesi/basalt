@@ -121,6 +121,9 @@ From an EXL3 checkpoint (--sections-from with --exl3)
                      BASE's other forms of its own projections, head and hyper-connection matrices (dense_i8, head_i8,
                      hc_fp8) are left out; so is an MTP layer whose matrices only hc_fp8 held (a --one-copy BASE), as
                      with --sections-from.
+                     With a mistral5 BASE only the routed experts come from DIR, gateless ([up | down | suh_u svh_u
+                     suh_d svh_d], tools/convert/exl3_mistral5.py, the MTP block's too); every other section is BASE's
+                     byte for byte, so --dense-q8-0, --chat-template and --ngram-from-base do not apply.
   --dense-q8-0       Q8_0 projections and shared experts whatever the source bitrate
   --ngram-from-base  BASE's n-gram table even when DIR holds ngram_embedding.safetensors
 

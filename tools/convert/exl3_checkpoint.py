@@ -303,6 +303,29 @@ def check_vocabulary(d, kv: dict) -> None:
                                  "it is not a pack of this model")
 
 
+def check_range(entries, roles) -> None:
+    """Refuse a matrix whose weights could pass fp16's range (the GPU prefill rounds them to fp16).  With
+    W = diag(suh) Hk inner Hn diag(svh) and Hk, Hn normalized 128-point Hadamard blocks, W[i, j] is
+    suh[i] svh[j] times a sum of 128 x 128 terms of Hk[i, a] inner[a, b] Hn[b, j], each at most max|inner| / 128 in
+    magnitude, so |W| <= max|codebook| max|suh| max|svh| 128 (the sum of squares gives the same: 128 max|inner|).
+    Only the scale vectors are read, a matrix per expert at a time.  `entries[l][e][r]` is role r's
+    ((trellis), (suh path, offset, n), (svh path, offset, n)) of expert e of layer l."""
+    top = float(np.abs(X.mul1_table().astype(np.float32)).max())
+    for l, layer in enumerate(entries):
+        for r, role in enumerate(roles):
+            bound = np.empty(len(layer))
+            for e, ex in enumerate(layer):
+                _, (up, uo, un), (vp, vo, vn) = ex[r]
+                su, sv = (np.fromfile(p, dtype="<f2", count=n, offset=o) for p, o, n in ((up, uo, un), (vp, vo, vn)))
+                bound[e] = top * float(np.abs(su).max(initial=0)) * float(np.abs(sv).max(initial=0)) * X.HAD
+            over = np.flatnonzero(bound > F16_MAX)
+            if over.size:
+                raise S.ConvertError(f"layer {l} expert {over[0]} {role}: its weights can reach {bound[over[0]]:.6g} "
+                                     f"(max |codebook| {top:g} x max |suh| x max |svh| x {X.HAD}), past fp16's "
+                                     f"{F16_MAX:g}" + (f"; {over.size - 1} more matrices in layer {l} {role}"
+                                                       if over.size > 1 else ""))
+
+
 class Exl3Experts:
     """The `experts` section of an EXL3 checkpoint and its `experts.layout`."""
 
@@ -366,25 +389,7 @@ class Exl3Experts:
         self._check_range()
 
     def _check_range(self):
-        """Refuse a matrix whose weights could pass fp16's range (the GPU prefill rounds them to fp16).  With
-        W = diag(suh) Hk inner Hn diag(svh) and Hk, Hn normalized 128-point Hadamard blocks, W[i, j] is
-        suh[i] svh[j] times a sum of 128 x 128 terms of Hk[i, a] inner[a, b] Hn[b, j], each at most max|inner| / 128 in
-        magnitude, so |W| <= max|codebook| max|suh| max|svh| 128 (the sum of squares gives the same: 128 max|inner|).
-        Only the scale vectors are read, a matrix per expert at a time."""
-        top = float(np.abs(X.mul1_table().astype(np.float32)).max())
-        for l, layer in enumerate(self.entries):
-            for r, role in enumerate(ROLES):
-                bound = np.empty(len(layer))
-                for e, ex in enumerate(layer):
-                    _, (up, uo, un), (vp, vo, vn) = ex[r]
-                    su, sv = (np.fromfile(p, dtype="<f2", count=n, offset=o) for p, o, n in ((up, uo, un), (vp, vo, vn)))
-                    bound[e] = top * float(np.abs(su).max(initial=0)) * float(np.abs(sv).max(initial=0)) * X.HAD
-                over = np.flatnonzero(bound > F16_MAX)
-                if over.size:
-                    raise S.ConvertError(f"layer {l} expert {over[0]} {role}: its weights can reach {bound[over[0]]:.6g} "
-                                         f"(max |codebook| {top:g} x max |suh| x max |svh| x {X.HAD}), past fp16's "
-                                         f"{F16_MAX:g}" + (f"; {over.size - 1} more matrices in layer {l} {role}"
-                                                           if over.size > 1 else ""))
+        check_range(self.entries, ROLES)
 
     def layout_text(self) -> bytes:
         head = ("# experts v5: layer gu_type d_type offset blob_bytes (n_expert %d, total %d); EXL3 mul1 experts, "
